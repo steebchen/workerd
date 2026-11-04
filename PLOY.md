@@ -107,6 +107,19 @@ responses without a `Content-Length` are counted exactly. It hands the totals to
 as 0. Tests: `tailReportsStreamedBodySizes` and `tailReportsUnreadBodyAsZero` in
 `worker-loader-cpu-limit-test.js`, and the chunked upload in `ploy/smoke-test/run.sh`.
 
+## Aborted streaming responses
+
+`v1.20261012.1-ploy.11` backports the generic KJ HTTP body-abort fix for
+cloudflare/workerd#6818. Aborting a chunked body now marks it broken instead of allowing its
+destructor to emit a successful terminating chunk. Gzip and Brotli output wrappers, and Ploy's
+`CountingOutputStream`, forward `abortWrite()` to the underlying stream.
+
+The Cap'n Proto revision stays pinned; `patches/capnp/` carries the small backport until the upstream
+fix is available in a dependency update. This is separate from the RPC byte-accounting fix in
+cloudflare/workerd#7754. The release smoke verifies that both an ordinary stream exception and a
+streaming CPU limit produce an incomplete transfer after the initial 200 response, while successful
+responses and body-size accounting remain unchanged. Both release architectures run this smoke.
+
 ## Releasing
 
 1. Rebase `ploy/main` onto the upstream release tag (`git rebase v1.YYYYMMDD.N`) and push it. The

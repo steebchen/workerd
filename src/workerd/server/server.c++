@@ -3219,6 +3219,10 @@ class CountingOutputStream final: public kj::AsyncOutputStream {
     return inner->whenWriteDisconnected();
   }
 
+  void abortWrite(kj::Exception&& exception) override {
+    inner->abortWrite(kj::mv(exception));
+  }
+
  private:
   kj::Own<kj::AsyncOutputStream> inner;
   kj::Own<HttpBodyCounts> counts;

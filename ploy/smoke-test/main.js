@@ -8,6 +8,22 @@ export default {
       let x = 0; for (let i = 0; i < n; i++) x = (x + i * 7) % 1000003;
       return new Response("burned " + x);
     }
+    if (url.pathname === "/stream-spin" || url.pathname === "/stream-throw") {
+      let sent = false;
+      const body = new ReadableStream({
+        async pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(new Uint8Array(4096));
+            return;
+          }
+          await scheduler.wait(50);
+          if (url.pathname === "/stream-throw") throw new Error("body failed");
+          for (;;) {}
+        },
+      });
+      return new Response(body, { headers: { "content-type": "application/x-ploy-test" } });
+    }
     if (url.pathname === "/upload") {
       await request.arrayBuffer();
       let remaining = Number(url.searchParams.get("size"));

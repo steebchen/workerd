@@ -1,0 +1,45 @@
+diff --git src/kj/compat/brotli.h src/kj/compat/brotli.h
+index dd901629..4c277515 100644
+--- a/src/kj/compat/brotli.h
++++ b/src/kj/compat/brotli.h
+@@ -167,6 +167,7 @@ public:
+   Promise<void> write(ArrayPtr<const ArrayPtr<const byte>> pieces) override;
+ 
+   Promise<void> whenWriteDisconnected() override { return inner.whenWriteDisconnected(); }
++  void abortWrite(kj::Exception&& exception) override { inner.abortWrite(kj::mv(exception)); }
+ 
+   inline Promise<void> flush() {
+     // brotli decoder does not use this parameter, but automatically flushes as much as it can.
+diff --git src/kj/compat/gzip.h src/kj/compat/gzip.h
+index 6e54e57c..1e7984e9 100644
+--- a/src/kj/compat/gzip.h
++++ b/src/kj/compat/gzip.h
+@@ -128,6 +128,7 @@ public:
+   Promise<void> write(ArrayPtr<const ArrayPtr<const byte>> pieces) override;
+ 
+   Promise<void> whenWriteDisconnected() override { return inner.whenWriteDisconnected(); }
++  void abortWrite(kj::Exception&& exception) override { inner.abortWrite(kj::mv(exception)); }
+ 
+   inline Promise<void> flush() {
+     return pump(Z_SYNC_FLUSH);
+diff --git src/kj/compat/http.c++ src/kj/compat/http.c++
+index 986a2b96..fe01b8ec 100644
+--- a/src/kj/compat/http.c++
++++ b/src/kj/compat/http.c++
+@@ -2688,6 +2688,16 @@ protected:
+     inner.finishBody();
+   }
+ 
++public:
++  void abortWrite(kj::Exception&& exception) override {
++    if (finished || weakInner == kj::none) return;
++    auto& inner = getInner();
++    inner.unsetCurrentWrapper(weakInner);
++    finished = true;
++    inner.abortBody();
++  }
++
++protected:
+   inline bool alreadyDone() { return weakInner == kj::none; }
+ 
+ private:

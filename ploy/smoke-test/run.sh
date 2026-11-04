@@ -71,6 +71,14 @@ sleep 1
 t "/tail-main" >/dev/null
 check "tail reports streamed body sizes" "$(grep '^/upload ' /tmp/body | tail -1)" "/upload 300000 777777 application/x-ploy-test"
 
+# A body that fails after the 200 headers were sent must end the connection without the terminating
+# chunk, so clients and caches see a truncated transfer (curl exit 18) instead of a complete body.
+for p in "/stream-spin?cpuMs=100" "/stream-throw"; do
+	curl -s --max-time 10 -o /tmp/body -w '%{http_code} %{size_download}' "http://127.0.0.1:8080$p" >/tmp/stream.out
+	code=$?
+	check "failed stream body is not completed ($p)" "$(cat /tmp/stream.out) $code" "200 4096 18"
+done
+
 r=$(t "/ping"); check "main worker unaffected" "$(echo $r | cut -d' ' -f1) $(cat /tmp/body)" "200 pong"
 kill $PID
 exit $fail

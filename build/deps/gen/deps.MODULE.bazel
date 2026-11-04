@@ -27,6 +27,10 @@ bazel_dep(name = "brotli", version = "1.2.0.bcr.3")
 # capnp-cpp
 http.archive(
     name = "capnp-cpp",
+    patch_strip = 1,
+    patches = [
+        "//:patches/capnp/0001-kj-http-abort-chunked-body-on-abortWrite.patch",
+    ],
     sha256 = "6d1ab3e79be93f5388473d2e2b9b475d60fde9db20626d2d5c13ea5b8b499bde",
     strip_prefix = "capnproto-capnproto-e866bdb/c++",
     type = "tgz",
