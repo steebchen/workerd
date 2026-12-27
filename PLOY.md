@@ -102,8 +102,8 @@ single Worker of a loader binding, off by default:
 
 ```capnp
 (name = "loader", workerLoader = (
-  workerMemoryBudgetBytes = 536870912,
-  workerMemoryLimitBytes = 1073741824,
+  workerMemoryBudgetBytes = 402653184,
+  workerMemoryLimitBytes = 805306368,
 )),
 ```
 
