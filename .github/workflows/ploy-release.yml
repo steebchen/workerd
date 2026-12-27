@@ -93,6 +93,16 @@ jobs:
         run: ./ploy/smoke-test/run.sh /tmp/workerd
       - name: Smoke test (memory limits)
         run: ./ploy/smoke-test/memory.sh /tmp/workerd
+      - name: Request time compared to the latest release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --output /tmp/workerd-latest.gz \
+            --pattern 'workerd-${{ matrix.arch }}.gz'
+          gunzip /tmp/workerd-latest.gz
+          chmod +x /tmp/workerd-latest
+          node ploy/smoke-test/memory-bench.mjs /tmp/workerd-latest /tmp/workerd
       - name: Check glibc requirement
         run: |
           # Debian 12 ships glibc 2.36; anything newer would fail to start in Ploy's images.

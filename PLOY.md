@@ -155,7 +155,8 @@ What this cannot catch:
 Implementation: `src/workerd/server/isolate-memory-limit.c++` and `WorkerLoaderNamespace` in
 `src/workerd/server/server.c++`. Tests: `src/workerd/api/tests/worker-loader-memory-limit-test.js`
 and `ploy/smoke-test/memory.sh`, which checks the log lines and that a stream of another Worker goes
-on.
+on. `ploy/smoke-test/memory-bench.mjs` compares the time of first and further requests with the
+latest release.
 
 ### Body sizes and content type in tail events
 
