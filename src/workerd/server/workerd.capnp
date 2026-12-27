@@ -547,6 +547,18 @@ struct Worker {
         # unlimited. Must not be lower than `workerMemoryBudgetBytes`.
         #
         # Bindings which specify the same `id` must also specify the same value.
+
+        processMemoryTargetBytes @32 :UInt64;
+        # Optional target for the memory of the whole process, heaps and native allocations together.
+        # While the process is above it, native memory that was freed but kept for later goes back to
+        # the operating system, in small portions every few seconds. If the process stays above it
+        # and much of its memory is in no Worker's account, a warning with the sizes is logged, at
+        # most once per hour. No Worker is unloaded or stopped because of it. Zero (the default)
+        # means no target.
+        #
+        # Set this on one loader only, as it is about the process. Only has an effect on Linux.
+        #
+        # Bindings which specify the same `id` must also specify the same value.
       }
 
       workerdDebugPort @28 :Void;

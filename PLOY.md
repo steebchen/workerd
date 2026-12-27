@@ -167,6 +167,41 @@ and `ploy/smoke-test/memory.sh`, which checks the log lines and that a stream of
 on. `ploy/smoke-test/memory-bench.mjs` compares the time of first and further requests with the
 latest release.
 
+### Memory of the process
+
+The limits above only see what V8 knows: heaps, buffers and what native code reports. The process
+holds more. Many native objects behind JavaScript ones are not reported, and the allocator keeps
+memory that was freed. In upstream nothing asks it to hand that back, so a process that has once
+been large stays large. This build adds a target for the process, off by default:
+
+```capnp
+(name = "loader", workerLoader = (processMemoryTargetBytes = 2147483648)),
+```
+
+The 5-second check of the loader also looks at the memory of the process (without what is backed by
+files). While that is above the target:
+
+- Up to 32 MiB of freed memory go back to the system in each check. The allocator keeps what it has
+  needed within the last minutes, so this does not take away memory that is about to be used again.
+  The event loop stands still meanwhile, for a few milliseconds. `--verbose` logs each portion with
+  its size and the time it took.
+- If the process is still above the target after two minutes, and more than a quarter of the target
+  is in nobody's account, one line is logged at WARNING, at most once per hour:
+  `process memory is high and not accounted for; namespace = <binding>; processMemory = <bytes>;
+  processMemoryTarget = <bytes>; unaccountedMemory = <bytes>; dynamicWorkerMemory = <bytes>;
+  staticWorkerMemory = <bytes>; freeMemory = <bytes>; releasedMemory = <bytes>;
+  longestReleaseMicros = <count>`.
+
+No Worker is unloaded or stopped because of it: the memory of a process cannot be split up exactly,
+so it proves nothing about a single Worker. `unaccountedMemory` is what is left of `processMemory`
+after the Workers and `freeMemory`, which is freed memory that the allocator still keeps.
+`releasedMemory` and `longestReleaseMicros` are since the start of the process.
+
+Set it on one loader only. It needs Linux, and tcmalloc to hand memory back.
+
+Implementation: `src/workerd/server/process-memory.c++` and `checkProcessMemory()` in
+`src/workerd/server/server.c++`. Test: `ploy/smoke-test/process-memory.mjs`.
+
 ### Body sizes and content type in tail events
 
 Upstream tail events say nothing about how many bytes a request moved. This build adds, for HTTP

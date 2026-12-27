@@ -1,0 +1,213 @@
+// Checks processMemoryTargetBytes from the outside, with four processes side by side:
+//
+// - freed: a tenant with much native memory is unloaded. The process shrinks again.
+// - off: the same without a target, to show that it would not shrink by itself.
+// - held: a tenant goes on holding native memory that nobody counts. One line with the sizes is
+//   logged, and no tenant is unloaded.
+// - counted: a tenant holds as much on its heap, which is counted. Nothing is logged.
+//
+// Usage: node process-memory.mjs <workerd binary>
+import { spawn } from 'node:child_process';
+import {
+  copyFileSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const MIB = 1024 * 1024;
+// Two minutes until the process is reported, and time to see that it is not reported twice.
+const DURATION_MS = 160_000;
+const PINGS_PER_SECOND = 100;
+// Handing memory back stops every request meanwhile. Far more than it takes, as CI machines stall.
+const LONGEST_PAUSE_MS = 100;
+const PORTION = 'handed freed memory back to the system';
+const LINE = 'process memory is high and not accounted for';
+
+const binary = process.argv[2];
+const dir = mkdtempSync(join(tmpdir(), 'process-memory-'));
+copyFileSync(
+  join(import.meta.dirname, 'process-memory.js'),
+  join(dir, 'main.js')
+);
+
+let failed = false;
+function check(what, ok, detail) {
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${what} (${detail})`);
+  if (!ok) failed = true;
+}
+
+async function scenario(port, { settings, path }) {
+  const file = join(dir, `${port}.capnp`);
+  writeFileSync(
+    file,
+    `using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [(name = "main", worker = (
+    modules = [(name = "main.js", esModule = embed "main.js")],
+    compatibilityDate = "2025-09-15",
+    bindings = [(name = "loader", workerLoader = (${settings}))],
+  ))],
+  sockets = [(name = "http", address = "127.0.0.1:${port}", http = (), service = "main")],
+);`
+  );
+  const child = spawn(binary, ['serve', file, '--experimental', '--verbose']);
+  let log = '';
+  for (const stream of [child.stdout, child.stderr])
+    stream.on('data', (chunk) => (log += chunk));
+  const get = async (target) => {
+    const response = await fetch(`http://127.0.0.1:${port}${target}`);
+    const text = await response.text();
+    if (!response.ok) throw new Error(`${target}: ${response.status} ${text}`);
+    return text;
+  };
+  const memory = () => {
+    const rollup = readFileSync(`/proc/${child.pid}/smaps_rollup`, 'utf8');
+    return (Number(/Anonymous:\s+(\d+)/.exec(rollup)[1]) * 1024) / MIB;
+  };
+
+  try {
+    for (let i = 0; ; i++) {
+      try {
+        await get('/?name=neighbour');
+        break;
+      } catch (error) {
+        if (i === 100 || child.exitCode !== null)
+          throw new Error(`workerd did not start: ${log}`, { cause: error });
+        await sleep(100);
+      }
+    }
+    const start = memory();
+    await get(`${path}?name=tenant`);
+    await sleep(1000);
+    const peak = memory();
+
+    // The neighbour goes on answering. Its longest wait contains the longest pause.
+    let requests = 1;
+    let answers = '';
+    let longestMs = 0;
+    const end = performance.now() + DURATION_MS;
+    while (performance.now() < end) {
+      const begin = performance.now();
+      answers = await get('/?name=neighbour');
+      longestMs = Math.max(longestMs, performance.now() - begin);
+      requests++;
+      await sleep(1000 / PINGS_PER_SECOND);
+    }
+    return {
+      start,
+      peak,
+      end: memory(),
+      longestMs,
+      lines: log.split('\n').filter((line) => line.includes(LINE)),
+      portions: [
+        ...log.matchAll(
+          new RegExp(`${PORTION}.*; bytes = (\\d+); micros = (\\d+)`, 'g')
+        ),
+      ].map((m) => ({ mib: Number(m[1]) / MIB, ms: Number(m[2]) / 1000 })),
+      dropped: log.split('dropped dynamic Worker').length - 1,
+      keptState: answers === `requests=${requests}`,
+      loads: await get('/loads?name=tenant'),
+      neighbourLoads: await get('/loads?name=neighbour'),
+    };
+  } finally {
+    child.kill();
+  }
+}
+
+const target = (mib) => `processMemoryTargetBytes = ${mib * MIB}`;
+// Far below what the tenant really holds, so that its copy is unloaded.
+const budget = `workerMemoryBudgetBytes = ${32 * MIB}`;
+try {
+  const [freed, off, held, counted] = await Promise.all([
+    scenario(8094, { settings: `${budget}, ${target(64)}`, path: '/native' }),
+    scenario(8095, { settings: budget, path: '/native' }),
+    scenario(8096, { settings: target(160), path: '/native' }),
+    scenario(8097, { settings: target(200), path: '/heap' }),
+  ]);
+  for (const [name, r] of Object.entries({ freed, off, held, counted })) {
+    console.log(
+      `     ${name.padEnd(8)} process ${r.start.toFixed(0)} MiB at the start, ${r.peak.toFixed(0)} with the tenant, ` +
+        `${r.end.toFixed(0)} at the end; longest wait of the neighbour ${r.longestMs.toFixed(1)} ms`
+    );
+    for (const line of r.lines) console.log(`     ${line.trim()}`);
+  }
+
+  const share = (r) => (r.end - r.start) / (r.peak - r.start);
+  const percent = (r) => `${(share(r) * 100).toFixed(0)}% is left`;
+  check('the tenant was unloaded', freed.dropped === 1, freed.dropped);
+  check(
+    'its memory went back to the system',
+    share(freed) < 0.4,
+    percent(freed)
+  );
+  const pauses = freed.portions.map((p) => p.ms).sort((a, b) => a - b);
+  const largest = Math.max(...freed.portions.map((p) => p.mib));
+  check(
+    'it went back in portions with short pauses',
+    pauses.length > 1 && pauses.at(-1) < LONGEST_PAUSE_MS,
+    `${pauses.length} portions, up to ${largest.toFixed(0)} MiB; pause p50 ${pauses[pauses.length >> 1]} ms, longest ${pauses.at(-1)} ms`
+  );
+  check(
+    'nothing goes back without a target',
+    !off.portions.length,
+    off.portions.length
+  );
+  check('without a target it stays', share(off) > 0.6, percent(off));
+  check(
+    'nothing is logged about freed memory',
+    !freed.lines.length,
+    freed.lines.length
+  );
+  check(
+    'nothing is logged without a target',
+    !off.lines.length,
+    off.lines.length
+  );
+  check(
+    'memory that nobody counts is logged once',
+    held.lines.length === 1,
+    held.lines.length
+  );
+  const sizes = Object.fromEntries(
+    [...(held.lines[0] ?? '').matchAll(/(\w+) = (\d+)/g)].map((m) => [
+      m[1],
+      Number(m[2]) / MIB,
+    ])
+  );
+  check(
+    'the line has the right size',
+    sizes.unaccountedMemory > (held.peak - held.start) / 2 &&
+      sizes.unaccountedMemory < held.peak,
+    sizes.unaccountedMemory
+  );
+  check(
+    'the line names no tenant',
+    !/tenant|neighbour/.test(held.lines.join()),
+    'names'
+  );
+  check(
+    'nothing is logged about counted memory',
+    !counted.lines.length,
+    counted.lines.length
+  );
+  for (const [name, r] of Object.entries({ held, counted }))
+    check(
+      `nobody is unloaded (${name})`,
+      r.loads === '1' && r.dropped === 0,
+      r.loads
+    );
+  for (const [name, r] of Object.entries({ freed, off, held, counted }))
+    check(
+      `the neighbour goes on (${name})`,
+      r.keptState && r.neighbourLoads === '1',
+      r.neighbourLoads
+    );
+} finally {
+  rmSync(dir, { recursive: true });
+}
+process.exit(failed ? 1 : 0);
