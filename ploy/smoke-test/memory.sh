@@ -62,24 +62,36 @@ wait $STREAM_C
 check "a dropped or cached copy with a growing stream is stopped (curl)" "$?" "18"
 check "its replacement works" "$(t '/?name=app-c' | cut -d' ' -f1)" "200"
 
-# app-d only holds more than its budget: replaced, not stopped.
+# app-d only holds more than its budget: replaced, not stopped. large-e always needs that much, so
+# replacing it again would not help. no-budget-f has only the limit.
 t '/hold?name=app-d' >/dev/null
+t '/hold?name=no-budget-f' >/dev/null
+t '/?name=large-e' >/dev/null
 i=0
 while [ $i -lt 40 ] && [ "$(t '/loads?name=app-d')" = "200 1" ]; do sleep 1; t '/?name=app-d' >/dev/null; i=$((i + 1)); done
 check "a tenant over its budget is loaded again" "$(t '/loads?name=app-d')" "200 2"
+i=0
+while [ $i -lt 45 ]; do sleep 1; t '/?name=large-e' >/dev/null; t '/?name=no-budget-f' >/dev/null; i=$((i + 1)); done
+check "a tenant that always needs more is loaded again only once" "$(t '/loads?name=large-e')" "200 2"
+check "without a budget nothing is loaded again" "$(t '/loads?name=no-budget-f')" "200 1"
 
 kill -0 $PID 2>/dev/null && echo "PASS the process is still the same" || { echo "FAIL the process ended"; fail=1; }
+high() { grep -c "dynamic Worker memory is high; namespace = $1; name = $2;" "$LOG"; }
 stopped() { grep -c "stopped dynamic Worker at its memory limit; namespace = loader; name = $1;" "$LOG"; }
 check "the log names what was stopped" "$(stopped app-a) $(stopped app-b) $(stopped app-c) $(stopped app-d)" "2 0 1 0"
 check "the log names what was dropped" "$(grep -c 'dropped dynamic Worker over its memory budget; namespace = loader; name = app-d;' "$LOG")" "1"
-holds "the log warns before that" "$(grep -c 'dynamic Worker memory is high; namespace = loader; name = app-d;' "$LOG")" -ge 1
+check "the log warns once per copy" "$(high loader app-d) $(high loader large-e) $(high noBudgetLoader no-budget-f)" "1 2 1"
+check "the log says once that a tenant is kept" \
+	"$(grep -c 'kept dynamic Worker that is over its memory budget again soon after loading; namespace = loader; name = large-e;' "$LOG")" "1"
+holds "the warning has the size without a budget, too" \
+	"$(sed -n 's/.*memory is high;.*name = no-budget-f; memoryUsage = \([0-9]*\);.*/\1/p' "$LOG")" -ge 134217728
 check "the log warns of nobody else" "$(grep -c 'name = app-b' "$LOG")" "0"
 check "the log holds nothing of the tenant" "$(grep -c 'secret-in\|x-secret\|not reached' "$LOG")" "0"
 grep 'dynamic Worker' "$LOG" | sed 's/^/     /' | cut -c1-300
 sleep 1
 check "tail events carry the outcome" "$(t /outcomes | grep -c 'app-a exceededMemory')" "2"
 sleep 5
-holds "memory was given back (RSS KiB)" "$(rss)" -lt $((700 * 1024))
+holds "memory was given back (RSS KiB)" "$(rss)" -lt $((1000 * 1024))
 
 kill -0 $STREAM_B 2>/dev/null && echo "PASS the other stream is still open" || { echo "FAIL the other stream ended"; fail=1; }
 kill $STREAM_B

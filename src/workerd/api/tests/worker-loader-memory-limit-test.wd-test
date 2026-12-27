@@ -14,6 +14,7 @@ const unitTests :Workerd.Config = (
             workerMemoryBudgetBytes = 134217728,
             workerMemoryLimitBytes = 268435456,
           )),
+          (name = "noBudgetLoader", workerLoader = (workerMemoryLimitBytes = 268435456)),
           # Drops every Worker from the cache as soon as it has been measured.
           (name = "tinyLoader", workerLoader = (maxCachedMemoryBytes = 1)),
         ],

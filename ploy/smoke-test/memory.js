@@ -39,6 +39,7 @@ export default {
     return new Response("requests=" + ++requests);
   }
 };`;
+const LARGE_TENANT = TENANT + "for (let i = 0; i < 160; i++) retained.push(heapMib());";
 const loads = new Map();
 
 export default {
@@ -47,12 +48,13 @@ export default {
     if (url.pathname === "/outcomes") return env.tail.fetch("http://tail/");
     const name = url.searchParams.get("name");
     if (url.pathname === "/loads") return new Response(String(loads.get(name) ?? 0));
-    const worker = env.loader.get(name, () => {
+    const loader = name.startsWith("no-budget-") ? env.noBudgetLoader : env.loader;
+    const worker = loader.get(name, () => {
       loads.set(name, (loads.get(name) ?? 0) + 1);
       return {
         compatibilityDate: "2025-09-15",
         mainModule: "tenant.js",
-        modules: { "tenant.js": TENANT },
+        modules: { "tenant.js": name.startsWith("large-") ? LARGE_TENANT : TENANT },
         globalOutbound: null,
         env: { SECRET: "secret-in-variable" },
         tails: [env.tail],

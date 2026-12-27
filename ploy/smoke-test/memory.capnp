@@ -13,6 +13,7 @@ const main :Workerd.Worker = (
       workerMemoryBudgetBytes = 134217728,
       workerMemoryLimitBytes = 268435456,
     )),
+    (name = "noBudgetLoader", workerLoader = (workerMemoryLimitBytes = 268435456)),
     (name = "tail", service = "tail"),
   ]
 );

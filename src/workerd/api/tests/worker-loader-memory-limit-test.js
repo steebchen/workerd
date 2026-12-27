@@ -80,8 +80,8 @@ const MAIN_MODULE = `
   }
 `;
 
-function newWorker(env, loads, name, overrides = {}) {
-  return env.loader.get(name, () => {
+function newWorker(env, loads, name, overrides = {}, loader = env.loader) {
+  return loader.get(name, () => {
     loads.set(name, (loads.get(name) ?? 0) + 1);
     return {
       compatibilityDate: '2025-01-01',
@@ -252,6 +252,65 @@ export let overBudgetIsReplaced = {
       await running.stillMoves();
       await running.stop();
     }
+  },
+};
+
+// A Worker that needs more than its budget as soon as it is loaded is replaced once. A second copy
+// shows that this does not help, so it stays, under the limit alone.
+export let largeWorkerIsReplacedOnce = {
+  async test(ctrl, env) {
+    const loads = new Map();
+    const name = 'largeWorkerIsReplacedOnce';
+    const get = () =>
+      newWorker(env, loads, name, {
+        modules: {
+          'main.js': `${MAIN_MODULE}
+            for (let i = 0; i < 160; i++) retained.push(heapMib());`,
+        },
+      }).getEntrypoint();
+    await get().ping();
+    assert.ok(
+      await eventually(async () => {
+        await get().ping();
+        return loads.get(name) === 2;
+      }),
+      'the first copy was not replaced'
+    );
+
+    // Long enough to be replaced twice more.
+    const until = Date.now() + 40_000;
+    while (Date.now() < until) {
+      await get().ping();
+      await scheduler.wait(500);
+    }
+    assert.strictEqual(loads.get(name), 2);
+
+    // The limit still applies to the copy that was kept.
+    await assert.rejects(get().growSlowly(), assertMemoryLimitError);
+    await get().ping();
+    assert.strictEqual(loads.get(name), 3);
+  },
+};
+
+// With a limit but no budget, a Worker is only ever stopped.
+export let withoutBudgetNothingIsReplaced = {
+  async test(ctrl, env) {
+    const loads = new Map();
+    const name = 'withoutBudgetNothingIsReplaced';
+    const get = () =>
+      newWorker(env, loads, name, {}, env.noBudgetLoader).getEntrypoint();
+    await get().holdHeap(160);
+    let pings = 0;
+    const until = Date.now() + 25_000;
+    while (Date.now() < until) {
+      assert.strictEqual(await get().ping(), ++pings);
+      await scheduler.wait(500);
+    }
+    assert.strictEqual(loads.get(name), 1);
+
+    await assert.rejects(get().growSlowly(), assertMemoryLimitError);
+    assert.strictEqual(await get().ping(), 1);
+    assert.strictEqual(loads.get(name), 2);
   },
 };
 
