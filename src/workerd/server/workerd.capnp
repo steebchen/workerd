@@ -526,8 +526,10 @@ struct Worker {
         # Optional soft limit on the memory of each single Worker loaded by this loader: its V8 heap
         # and external memory plus its retained source. A Worker that stays above it after garbage
         # collection is removed from the cache, however recently it was used. What it is doing
-        # finishes, and the next request for its name loads it again. A warning is logged once a
-        # Worker reaches half of this. Zero (the default) means unlimited.
+        # finishes, and the next request for its name loads it again. If that copy is above it again
+        # within 10 minutes, it is kept: the Worker simply needs that much. A warning is logged from
+        # half of this on, or of `workerMemoryLimitBytes` without a budget. Zero (the default) means
+        # unlimited.
         #
         # Memory is checked every few seconds, so a Worker that uses more for a short time is kept.
         #

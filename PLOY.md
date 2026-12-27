@@ -112,6 +112,11 @@ its running requests finish, and the next request loads a fresh copy. All copies
 5 seconds. One that is above the budget twice in a row is garbage collected first (at most once a
 minute, and only then), so memory that is used for a short time and given back costs nothing.
 
+That is for memory that adds up over time. A Worker whose next copy is over the budget again within
+10 minutes of loading simply needs that much: this copy is kept, one line is logged, and only the
+limit applies to it. So a name is never replaced more often than every 10 minutes, apart from the
+first time.
+
 `workerMemoryLimitBytes` is the hard one, and applies to every copy, also to those that were removed
 from the cache and live on because of an open stream, WebSocket or `waitUntil()` task. JavaScript is
 terminated, all requests of this copy fail with `Worker exceeded memory limit.` (tail outcome
@@ -132,8 +137,9 @@ Worker or its requests:
 
 | Message | When |
 | --- | --- |
-| `dynamic Worker memory is high` | Once per copy at half of the budget (or of the limit, without a budget), and once more after it was removed from the cache |
+| `dynamic Worker memory is high` | From half of the budget on (or of the limit, without a budget), at most once per copy and hour |
 | `dropped dynamic Worker over its memory budget` | Removed from the cache |
+| `kept dynamic Worker that is over its memory budget again soon after loading` | See above; once per name |
 | `stopped dynamic Worker at its memory limit` | `cause` is `heap`, `external` or `total` |
 | `paused dynamic Worker after repeated stops at its memory limit` | With `stops` and `pauseSeconds` |
 | `canceled background work of a dynamic Worker that nothing uses any more` | See below |
@@ -142,6 +148,9 @@ Worker or its requests:
 Copies stay on a list from loading until nothing uses them. This also changes what happens to
 `waitUntil()` work of a copy that was removed from the cache: upstream cancels it as soon as the
 last request ends, here it may finish, for at most 10 minutes. It does not hold up a shutdown.
+Together these copies have no limit of their own, as anything that frees their memory would cut off
+streams and work of Workers that did nothing wrong. Each of them has the hard limit, and
+`droppedWorkers` and `droppedMemory` in the eviction line say how many there are.
 
 What this cannot catch:
 

@@ -5648,6 +5648,12 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   // Pause after the second stop in a row; it doubles with every further one.
   static constexpr kj::Duration MIN_PAUSE = 5 * kj::SECONDS;
   static constexpr kj::Duration MAX_PAUSE = 60 * kj::SECONDS;
+  // A copy that is over the budget again this soon after loading would be replaced for ever.
+  static constexpr kj::Duration REPEATED_DROP_WINDOW = 10 * kj::MINUTES;
+  // How long a drop at the budget is remembered if the name is not loaded again.
+  static constexpr kj::Duration DROP_RECORD_LIFETIME = 24 * kj::HOURS;
+  // Each copy whose memory is high is logged at most this often.
+  static constexpr kj::Duration WARNING_INTERVAL = 1 * kj::HOURS;
 
   class WorkerStubImpl;
 
@@ -5663,6 +5669,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
           name(kj::mv(name)),
           memoryLimit(kj::mv(memoryLimit)),
           loadedAt(loadedAt),
+          nextWarning(loadedAt),
           nextForcedGc(loadedAt) {}
     ~LiveWorker() noexcept(false) {
       memoryLimit->clearOnStopped();
@@ -5685,7 +5692,9 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
     // As of the last measurement.
     size_t memoryUsage = 0;
-    bool warned = false;
+    kj::TimePoint nextWarning;
+    // Replacing this copy would not help, so only the limit applies to it.
+    bool keptOverBudget = false;
     // Set while memory is above what the copy may use: the number of full garbage collections when
     // that was first seen.
     kj::Maybe<uint> fullGcCountWhenHigh;
@@ -5708,6 +5717,12 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     kj::TimePoint pausedUntil;
   };
 
+  // Names that were dropped at their memory budget, until a later copy has stayed below it.
+  struct DropRecord {
+    kj::TimePoint lastSeen;
+    bool warned = false;
+  };
+
   Server& server;
   kj::String namespaceName;
   WorkerLoaderMemoryLimits memoryLimits;
@@ -5715,6 +5730,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   kj::HashMap<uint64_t, kj::Rc<LiveWorker>> liveWorkers;
   uint64_t nextWorkerId = 0;
   kj::HashMap<kj::String, StopRecord> stops;
+  kj::HashMap<kj::String, DropRecord> budgetDrops;
 
   kj::HashMap<kj::String, CachedIsolate> isolates;
   uint64_t nextLiveliness = 0;
@@ -5807,8 +5823,6 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       totalCachedMemory -= entry.memoryUsage;
       worker.cached = false;
       worker.droppedAt = server.timer.now();
-      // A copy that lives on is worth another warning.
-      worker.warned = false;
       // Destroyed only once the cache is consistent again.
       auto stub = kj::mv(entry.stub);
       isolates.erase(KJ_ASSERT_NONNULL(worker.name));
@@ -5906,6 +5920,9 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       stops.eraseAll([now = server.timer.now()](kj::String&, StopRecord& record) {
         return now - record.lastStop > REPEATED_STOP_WINDOW;
       });
+      budgetDrops.eraseAll([now = server.timer.now()](kj::String&, DropRecord& record) {
+        return now - record.lastSeen > DROP_RECORD_LIFETIME;
+      });
     }
   }
 
@@ -5916,20 +5933,26 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
     auto& service = *KJ_UNWRAP_OR_RETURN(worker.service);
     auto live = liveMemory(worker, measure(worker, service));
+    auto now = server.timer.now();
 
     uint64_t budget = memoryLimits.workerMemoryBudgetBytes;
     uint64_t limit = memoryLimits.workerMemoryLimitBytes;
 
     auto warnAt = (budget != 0 ? budget : limit) / 2;
-    if (warnAt != 0 && live >= warnAt && !worker.warned) {
-      worker.warned = true;
+    if (warnAt != 0 && live >= warnAt && now >= worker.nextWarning) {
+      worker.nextWarning = now + WARNING_INTERVAL;
       KJ_LOG(WARNING,
           kj::str("dynamic Worker memory is high; ", describe(worker, live),
               "; memoryBudget = ", budget, "; memoryLimit = ", limit));
     }
 
+    if (worker.cached && live <= budget && now - worker.loadedAt > REPEATED_DROP_WINDOW) {
+      budgetDrops.erase(KJ_ASSERT_NONNULL(worker.name));
+    }
+
     // Only a cached copy can be dropped. What is left of the others can only be stopped.
-    auto allowed = worker.cached && budget != 0 ? budget : limit;
+    bool mayDrop = budget != 0 && worker.cached && !worker.keptOverBudget;
+    auto allowed = mayDrop ? budget : limit;
     if (allowed == 0 || live <= allowed) {
       worker.fullGcCountWhenHigh = kj::none;
       return;
@@ -5942,7 +5965,6 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     KJ_IF_SOME(before, worker.fullGcCountWhenHigh) {
       auto heap = worker.memoryLimit->getHeapAfterFullGc().orDefault(0);
       if (heap <= allowed || fullGcCount == before) {
-        auto now = server.timer.now();
         if (now < worker.nextForcedGc) return;
         worker.nextForcedGc = now + FORCED_GC_INTERVAL;
         service.collectGarbage();
@@ -5956,12 +5978,43 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     if (limit != 0 && live > limit) {
       worker.memoryLimit->stop("total"_kj, live);
       worker.memoryLimit->settle();
-    } else if (budget != 0 && live > budget && worker.cached) {
-      KJ_LOG(WARNING,
-          kj::str("dropped dynamic Worker over its memory budget; ", describe(worker, live),
-              "; memoryBudget = ", budget));
-      dropFromCache(worker);
+    } else if (mayDrop && live > budget) {
+      // Measuring can have evicted the copy already.
+      if (worker.cached) overBudget(worker, live);
     }
+  }
+
+  // Replaces a cached copy that holds more than the budget, unless the Worker simply needs that
+  // much: then the next copy would be over the budget right away, too.
+  void overBudget(LiveWorker& worker, size_t live) {
+    auto now = server.timer.now();
+    auto& name = KJ_ASSERT_NONNULL(worker.name);
+    uint64_t budget = memoryLimits.workerMemoryBudgetBytes;
+
+    KJ_IF_SOME(record, budgetDrops.find(name)) {
+      record.lastSeen = now;
+      if (now - worker.loadedAt <= REPEATED_DROP_WINDOW) {
+        worker.keptOverBudget = true;
+        worker.fullGcCountWhenHigh = kj::none;
+        if (!record.warned) {
+          record.warned = true;
+          KJ_LOG(WARNING,
+              kj::str(
+                  "kept dynamic Worker that is over its memory budget again soon after loading; ",
+                  describe(worker, live), "; memoryBudget = ", budget,
+                  "; memoryLimit = ", memoryLimits.workerMemoryLimitBytes));
+        }
+        return;
+      }
+      record.warned = false;
+    } else {
+      budgetDrops.insert(kj::str(name), DropRecord{.lastSeen = now});
+    }
+
+    KJ_LOG(WARNING,
+        kj::str("dropped dynamic Worker over its memory budget; ", describe(worker, live),
+            "; memoryBudget = ", budget));
+    dropFromCache(worker);
   }
 
   // Memory that is in use, without garbage on the heap that V8 has not collected yet.
