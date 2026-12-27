@@ -1,10 +1,12 @@
-// Checks processMemoryTargetBytes from the outside, with four processes side by side:
+// Checks processMemoryTargetBytes and reportNativeMemory from the outside, with six processes side
+// by side:
 //
 // - freed: a tenant with much native memory is unloaded. The process shrinks again.
 // - off: the same without a target, to show that it would not shrink by itself.
 // - held: a tenant goes on holding native memory that nobody counts. One line with the sizes is
 //   logged, and no tenant is unloaded.
 // - counted: a tenant holds as much on its heap, which is counted. Nothing is logged.
+// - objects, tee: like held, with the estimate switched on. The tenant is named, and only it.
 //
 // Usage: node process-memory.mjs <workerd binary>
 import { spawn } from 'node:child_process';
@@ -26,6 +28,7 @@ const PINGS_PER_SECOND = 100;
 // Handing memory back stops every request meanwhile. Far more than it takes, as CI machines stall.
 const LONGEST_PAUSE_MS = 100;
 const PORTION = 'handed freed memory back to the system';
+const WOULD_DROP = 'would drop dynamic Worker';
 const LINE = 'process memory is high and not accounted for';
 
 const binary = process.argv[2];
@@ -109,6 +112,10 @@ const config :Workerd.Config = (
           new RegExp(`${PORTION}.*; bytes = (\\d+); micros = (\\d+)`, 'g')
         ),
       ].map((m) => ({ mib: Number(m[1]) / MIB, ms: Number(m[2]) / 1000 })),
+      wouldDrop: log.split('\n').filter((line) => line.includes(WOULD_DROP)),
+      summaries: log
+        .split('\n')
+        .filter((line) => line.includes('estimated the native memory')),
       dropped: log.split('dropped dynamic Worker').length - 1,
       keptState: answers === `requests=${requests}`,
       loads: await get('/loads?name=tenant'),
@@ -122,19 +129,41 @@ const config :Workerd.Config = (
 const target = (mib) => `processMemoryTargetBytes = ${mib * MIB}`;
 // Far below what the tenant really holds, so that its copy is unloaded.
 const budget = `workerMemoryBudgetBytes = ${32 * MIB}`;
+// More than the tenant is known to hold, and less than it does.
+const enough = `workerMemoryBudgetBytes = ${128 * MIB}`;
+const report = 'reportNativeMemory = true';
 try {
-  const [freed, off, held, counted] = await Promise.all([
+  const [freed, off, held, counted, objects, tee] = await Promise.all([
     scenario(8094, { settings: `${budget}, ${target(64)}`, path: '/native' }),
     scenario(8095, { settings: budget, path: '/native' }),
     scenario(8096, { settings: target(160), path: '/native' }),
-    scenario(8097, { settings: target(200), path: '/heap' }),
+    scenario(8097, {
+      settings: `${target(200)}, ${report}, workerMemoryBudgetBytes = ${500 * MIB}`,
+      path: '/heap',
+    }),
+    scenario(8098, {
+      settings: `${target(160)}, ${report}, ${enough}`,
+      path: '/native',
+    }),
+    scenario(8099, {
+      settings: `${target(160)}, ${report}, ${enough}`,
+      path: '/tee',
+    }),
   ]);
-  for (const [name, r] of Object.entries({ freed, off, held, counted })) {
+  for (const [name, r] of Object.entries({
+    freed,
+    off,
+    held,
+    counted,
+    objects,
+    tee,
+  })) {
     console.log(
       `     ${name.padEnd(8)} process ${r.start.toFixed(0)} MiB at the start, ${r.peak.toFixed(0)} with the tenant, ` +
         `${r.end.toFixed(0)} at the end; longest wait of the neighbour ${r.longestMs.toFixed(1)} ms`
     );
-    for (const line of r.lines) console.log(`     ${line.trim()}`);
+    for (const line of [...r.lines, ...r.wouldDrop, ...r.summaries])
+      console.log(`     ${line.trim()}`);
   }
 
   const share = (r) => (r.end - r.start) / (r.peak - r.start);
@@ -195,13 +224,51 @@ try {
     !counted.lines.length,
     counted.lines.length
   );
-  for (const [name, r] of Object.entries({ held, counted }))
+  for (const [name, r] of Object.entries({ freed, off, held, counted }))
+    check(
+      `no tenant is blamed (${name})`,
+      !r.wouldDrop.length && !r.summaries.length,
+      0
+    );
+  for (const [name, r] of Object.entries({ objects, tee })) {
+    check(
+      `the tenant is named once (${name})`,
+      r.wouldDrop.length === 1,
+      r.wouldDrop.length
+    );
+    const line = r.wouldDrop.join();
+    check(
+      `and nobody else (${name})`,
+      /name = tenant;/.test(line) && !/neighbour/.test(line),
+      'names'
+    );
+    const estimate =
+      Number(/estimatedNativeMemory = (\d+)/.exec(line)?.[1]) / MIB;
+    check(
+      `with about the right size (${name})`,
+      estimate > 120 && estimate < 260,
+      `${estimate} MiB`
+    );
+    check(
+      `the round is logged once (${name})`,
+      r.summaries.length === 1,
+      r.summaries.length
+    );
+  }
+  for (const [name, r] of Object.entries({ held, counted, objects, tee }))
     check(
       `nobody is unloaded (${name})`,
       r.loads === '1' && r.dropped === 0,
       r.loads
     );
-  for (const [name, r] of Object.entries({ freed, off, held, counted }))
+  for (const [name, r] of Object.entries({
+    freed,
+    off,
+    held,
+    counted,
+    objects,
+    tee,
+  }))
     check(
       `the neighbour goes on (${name})`,
       r.keptState && r.neighbourLoads === '1',

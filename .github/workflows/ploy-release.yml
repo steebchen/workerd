@@ -77,7 +77,9 @@ jobs:
             //src/workerd/api/tests:worker-loader-eviction-test@ \
             //src/workerd/api/tests:worker-loader-limits-test@ \
             //src/workerd/api/tests:worker-loader-memory-limit-test@ \
-            //src/workerd/api/tests:worker-loader-test@
+            //src/workerd/api/tests:worker-loader-test@ \
+            //src/workerd/jsg:memory-test@ \
+            //src/workerd/util:stream-utils-test@
       - name: Save Bazel cache
         if: always()
         uses: actions/cache/save@v4

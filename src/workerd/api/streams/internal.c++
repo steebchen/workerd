@@ -13,6 +13,7 @@
 #include <workerd/jsg/jsg.h>
 #include <workerd/jsg/ser.h>
 #include <workerd/util/autogate.h>
+#include <workerd/util/stream-utils.h>
 #include <workerd/util/string-buffer.h>
 
 #include <kj/vector.h>
@@ -1195,7 +1196,8 @@ ReadableStreamController::Tee ReadableStreamInternalController::tee(jsg::Lock& j
         return makeTee(kj::mv(tee.branches[0]), kj::mv(tee.branches[1]));
       }
 
-      auto tee = kj::newTee(kj::heap<TeeAdapter>(kj::mv(readable)), bufferLimit);
+      auto tee = newCountedTee(kj::heap<TeeAdapter>(kj::mv(readable)), bufferLimit,
+          ioContext.getWorker().getIsolate().getTeeBufferCount().addRef());
 
       return makeTee(kj::heap<TeeBranch>(newTeeErrorAdapter(kj::mv(tee.branches[0]))),
           kj::heap<TeeBranch>(newTeeErrorAdapter(kj::mv(tee.branches[1]))));

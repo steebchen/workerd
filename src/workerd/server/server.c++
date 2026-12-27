@@ -4880,6 +4880,22 @@ class Server::WorkerService final: public Service,
     });
   }
 
+  // Estimates the memory of native objects that getCurrentMemoryUsage() does not contain. Returns
+  // none at `deadline` if there is more to do. Then call it again.
+  kj::Maybe<size_t> estimateNativeMemory(kj::TimePoint deadline, size_t sampleSize) const {
+    return worker->runInLockScope(
+        Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock& lock) -> kj::Maybe<size_t> {
+      auto& tracer = jsg::HeapTracer::getTracer(lock.getIsolate());
+      return tracer.sampleNativeMemory(deadline, sampleSize)
+          .map([](jsg::NativeMemorySample sample) { return sample.estimate(); });
+    });
+  }
+
+  // What this Worker's tees buffer, which getCurrentMemoryUsage() does not contain either.
+  size_t getTeeBufferSize() const {
+    return worker->getIsolate().getTeeBufferCount()->get();
+  }
+
   // Runs a full garbage collection, including the buffers it finds.
   void collectGarbage() const {
     worker->runInLockScope(Worker::Lock::TakeSynchronously(kj::none), [](Worker::Lock& lock) {
@@ -5053,6 +5069,7 @@ struct WorkerLoaderMemoryLimits {
   uint64_t workerMemoryBudgetBytes = 0;
   uint64_t workerMemoryLimitBytes = 0;
   uint64_t processMemoryTargetBytes = 0;
+  bool reportNativeMemory = false;
 
   bool operator==(const WorkerLoaderMemoryLimits&) const = default;
 };
@@ -5437,6 +5454,7 @@ static kj::Maybe<WorkerdApi::Global> createBinding(kj::StringPtr workerName,
         .workerMemoryBudgetBytes = loaderConf.getWorkerMemoryBudgetBytes(),
         .workerMemoryLimitBytes = loaderConf.getWorkerMemoryLimitBytes(),
         .processMemoryTargetBytes = loaderConf.getProcessMemoryTargetBytes(),
+        .reportNativeMemory = loaderConf.getReportNativeMemory(),
       };
       if (channel.memoryLimits.workerMemoryLimitBytes != 0 &&
           channel.memoryLimits.workerMemoryLimitBytes <
@@ -5665,6 +5683,11 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   static constexpr kj::Duration PROCESS_REPORT_DELAY = 2 * kj::MINUTES;
   // The process is reported if more than this share of its target is not accounted for.
   static constexpr size_t UNACCOUNTED_SHARE = 4;
+  // Native memory is estimated from about this many objects of each copy, for at most this long in
+  // each check, and all over again after a while.
+  static constexpr size_t NATIVE_MEMORY_SAMPLE_SIZE = 1000;
+  static constexpr kj::Duration NATIVE_MEMORY_CHECK_TIME = 5 * kj::MILLISECONDS;
+  static constexpr kj::Duration NATIVE_MEMORY_INTERVAL = 10 * kj::MINUTES;
 
   class WorkerStubImpl;
 
@@ -5681,7 +5704,8 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
           memoryLimit(kj::mv(memoryLimit)),
           loadedAt(loadedAt),
           nextWarning(loadedAt),
-          nextForcedGc(loadedAt) {}
+          nextForcedGc(loadedAt),
+          nextNativeMemoryWarning(loadedAt) {}
     ~LiveWorker() noexcept(false) {
       memoryLimit->clearOnStopped();
     }
@@ -5710,6 +5734,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     // that was first seen.
     kj::Maybe<uint> fullGcCountWhenHigh;
     kj::TimePoint nextForcedGc;
+    kj::TimePoint nextNativeMemoryWarning;
 
     // The namespace is gone, or about to be.
     bool unlinked = false;
@@ -5752,6 +5777,21 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   kj::Maybe<kj::TimePoint> processHighSince;
   kj::Maybe<kj::TimePoint> nextProcessReport;
   kj::Duration longestRelease = 0 * kj::SECONDS;
+
+  // A round of estimates over all copies, spread over as many checks as it takes.
+  struct NativeMemoryRound {
+    kj::Vector<uint64_t> workersLeft;
+    // The copy at the end of `workersLeft` is above its budget and is estimated a second time,
+    // without garbage.
+    bool collectedGarbage = false;
+    size_t workers = 0;
+    size_t nativeMemory = 0;
+    size_t teeBuffers = 0;
+    kj::Duration longestCheck = 0 * kj::SECONDS;
+  };
+  kj::Maybe<NativeMemoryRound> nativeMemoryRound;
+  kj::Maybe<kj::TimePoint> nextNativeMemoryRound;
+  kj::Maybe<kj::TimePoint> nextNativeMemorySummary;
 
   void retainWhileStarting(kj::Rc<WorkerStubImpl>& stub);
 
@@ -5953,6 +5993,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     size_t before = KJ_UNWRAP_OR_RETURN(getProcessMemory());
     if (before <= target) {
       processHighSince = kj::none;
+      nativeMemoryRound = kj::none;
       return;
     }
 
@@ -5975,7 +6016,8 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       if (processHighSince == kj::none) processHighSince = now;
       return;
     }
-    if (now < nextProcessReport.orDefault(now)) return;
+    bool report = now >= nextProcessReport.orDefault(now);
+    if (!report && !memoryLimits.reportNativeMemory) return;
 
     size_t process = getProcessMemory().orDefault(before);
     size_t dynamicWorkers = 0;
@@ -5991,7 +6033,12 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     }
     auto accounted = saturatingAdd(saturatingAdd(dynamicWorkers, staticWorkers), allocator.free);
     size_t unaccounted = process > accounted ? process - accounted : 0;
-    if (process <= target || unaccounted <= target / UNACCOUNTED_SHARE) return;
+    if (process <= target || unaccounted <= target / UNACCOUNTED_SHARE) {
+      nativeMemoryRound = kj::none;
+      return;
+    }
+    if (memoryLimits.reportNativeMemory) estimateNativeMemory(unaccounted);
+    if (!report) return;
 
     nextProcessReport = now + WARNING_INTERVAL;
     KJ_LOG(WARNING,
@@ -6001,6 +6048,98 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
             "; staticWorkerMemory = ", staticWorkers, "; freeMemory = ", allocator.free,
             "; releasedMemory = ", allocator.released,
             "; longestReleaseMicros = ", longestRelease / kj::MICROSECONDS));
+  }
+
+  // Looks for the Workers that hold what nobody accounts for, and only says so. `unaccounted` is
+  // how much that is.
+  void estimateNativeMemory(size_t unaccounted) {
+    auto now = server.timer.now();
+    if (nativeMemoryRound == kj::none) {
+      if (now < nextNativeMemoryRound.orDefault(now)) return;
+      nextNativeMemoryRound = now + NATIVE_MEMORY_INTERVAL;
+      auto& round = nativeMemoryRound.emplace();
+      for (auto& entry: liveWorkers) round.workersLeft.add(entry.key);
+    }
+    auto& round = KJ_ASSERT_NONNULL(nativeMemoryRound);
+
+    auto& clock = kj::systemPreciseMonotonicClock();
+    auto start = clock.now();
+    auto deadline = start + NATIVE_MEMORY_CHECK_TIME;
+    KJ_DEFER(round.longestCheck = kj::max(round.longestCheck, clock.now() - start));
+
+    while (!round.workersLeft.empty()) {
+      if (clock.now() >= deadline) return;
+      auto next = [&]() {
+        round.collectedGarbage = false;
+        round.workersLeft.removeLast();
+      };
+      // One that cannot be estimated must not hold up the others.
+      KJ_ON_SCOPE_FAILURE(next());
+      KJ_IF_SOME(entry, liveWorkers.find(round.workersLeft.back())) {
+        auto worker = entry.addRef();
+        if (worker->memoryLimit->isExceeded()) {
+          next();
+          continue;
+        }
+        KJ_IF_SOME(service, worker->service) {
+          auto native = KJ_UNWRAP_OR_RETURN(
+              service->estimateNativeMemory(deadline, NATIVE_MEMORY_SAMPLE_SIZE));
+          auto teeBuffers = service->getTeeBufferSize();
+          // The estimate can be wrong, but no Worker holds more than there is.
+          auto total = kj::min(saturatingAdd(native, teeBuffers), unaccounted);
+          if (checkNativeMemory(*worker, *service, total, teeBuffers, round.collectedGarbage)) {
+            round.collectedGarbage = true;
+            return;
+          }
+          ++round.workers;
+          round.nativeMemory = saturatingAdd(round.nativeMemory, total);
+          round.teeBuffers = saturatingAdd(round.teeBuffers, teeBuffers);
+        }
+      }
+      next();
+    }
+
+    if (now >= nextNativeMemorySummary.orDefault(now)) {
+      nextNativeMemorySummary = now + WARNING_INTERVAL;
+      auto longest = kj::max(round.longestCheck, clock.now() - start);
+      KJ_LOG(WARNING,
+          kj::str("estimated the native memory of dynamic Workers; namespace = ", namespaceName,
+              "; workers = ", round.workers, "; estimatedNativeMemory = ", round.nativeMemory,
+              "; teeBufferMemory = ", round.teeBuffers, "; unaccountedMemory = ", unaccounted,
+              "; longestCheckMicros = ", longest / kj::MICROSECONDS));
+    }
+  }
+
+  // Logs if the copy would be dropped if `native` counted towards its budget, by the same rules as
+  // in checkMemory() and overBudget(). Returns true if it has collected garbage instead, so that the
+  // estimate has to be made again.
+  bool checkNativeMemory(LiveWorker& worker,
+      WorkerService& service,
+      size_t native,
+      size_t teeBuffers,
+      bool collectedGarbage) {
+    auto now = server.timer.now();
+    uint64_t budget = memoryLimits.workerMemoryBudgetBytes;
+    if (budget == 0 || !worker.cached || worker.keptOverBudget) return false;
+    if (now < worker.nextNativeMemoryWarning) return false;
+
+    auto live = liveMemory(worker, service.getCurrentMemoryUsage());
+    if (live > budget || saturatingAdd(live, native) <= budget) return false;
+    if (now - worker.loadedAt <= REPEATED_DROP_WINDOW &&
+        budgetDrops.find(KJ_ASSERT_NONNULL(worker.name)) != kj::none) {
+      return false;
+    }
+    if (!collectedGarbage) {
+      service.collectGarbage();
+      return true;
+    }
+
+    worker.nextNativeMemoryWarning = now + WARNING_INTERVAL;
+    KJ_LOG(WARNING,
+        kj::str("would drop dynamic Worker over its memory budget with its native memory; ",
+            describe(worker, live), "; estimatedNativeMemory = ", native,
+            "; teeBufferMemory = ", teeBuffers, "; memoryBudget = ", budget));
+    return false;
   }
 
   void checkMemory(LiveWorker& worker) {

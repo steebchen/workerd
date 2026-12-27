@@ -20,8 +20,10 @@
 #include <kj/debug.h>
 #include <kj/list.h>
 #include <kj/refcount.h>
+#include <kj/time.h>
 #include <kj/vector.h>
 
+#include <random>
 #include <typeinfo>
 
 // Niche value optimization for v8::TracedReference<T>. This teaches kj::Maybe to use
@@ -474,6 +476,18 @@ class Wrappable: public kj::Refcounted {
   friend class Ref;
 };
 
+// What a walk over the native objects of an isolate has found.
+struct NativeMemorySample {
+  size_t objects = 0;
+  size_t sampled = 0;
+  size_t sampledBytes = 0;
+  size_t largestSample = 0;
+
+  // What all objects together hold. The largest one counts once: if something large exists only
+  // once, it must not stand for all the objects that were not looked at.
+  size_t estimate() const;
+};
+
 // For historical reasons, this is actually implemented in setup.c++.
 class HeapTracer: public v8::EmbedderRootsHandler {
  public:
@@ -498,8 +512,17 @@ class HeapTracer: public v8::EmbedderRootsHandler {
     wrappers.add(wrappable);
   }
   void removeWrapper(kj::Badge<Wrappable>, Wrappable& wrappable) {
+    if (nativeMemoryWalk != kj::none) stepOver(wrappable);
     wrappers.remove(wrappable);
   }
+
+  // Estimates how much memory the native objects behind JavaScript ones hold, from a random sample
+  // of about `sampleSize` of them. V8 is not told about most of it. This is less than the real
+  // size, as not every object reports all it holds.
+  //
+  // Goes on until `deadline` and returns none if there is more to do. Then call it again. Call it
+  // under the isolate lock.
+  kj::Maybe<NativeMemorySample> sampleNativeMemory(kj::TimePoint deadline, size_t sampleSize);
   void clearWrappers();
 
   // Detach the V8 wrapper from every live Wrappable and release the wrapper's ownership share,
@@ -562,6 +585,24 @@ class HeapTracer: public v8::EmbedderRootsHandler {
 
   // List of all Wrappables for which a JavaScript wrapper exists.
   kj::List<Wrappable, &Wrappable::link> wrappers;
+
+  struct NativeMemoryWalk {
+    kj::List<Wrappable, &Wrappable::link>::Iterator next;
+    // Objects that are added meanwhile are at the end and not visited, so the walk does end.
+    size_t remaining;
+    // One in `stride` objects is sampled, at random distances: objects of the same kind can follow
+    // each other in a pattern.
+    size_t stride;
+    size_t untilSample;
+    NativeMemorySample result;
+  };
+  kj::Maybe<NativeMemoryWalk> nativeMemoryWalk;
+  std::minstd_rand random;
+
+  size_t randomDistance(size_t stride);
+
+  // Called before an object leaves `wrappers`, which the iterator would not survive.
+  void stepOver(Wrappable& wrappable);
 
   // Freelists of shim objects for wrappers that were collected during a minor GC. The shim
   // objects can be reused for future allocations before the next major GC.

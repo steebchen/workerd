@@ -2,7 +2,7 @@ const TENANT = `
 const retained = [];
 let requests = 0;
 export default {
-  async fetch(request) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/native") {
       // About 200 MiB of native memory that V8 is not told about, and 40 MiB on the heap.
@@ -12,6 +12,21 @@ export default {
         for (let j = 0; j < 20; j++) headers.set("x-h" + j, "v".repeat(2000) + i);
         retained.push(headers);
       }
+    }
+    if (url.pathname === "/tee") {
+      // 200 MiB that only one of two branches has read.
+      const { readable, writable } = new IdentityTransformStream();
+      const [read, unread] = readable.tee();
+      const writer = writable.getWriter();
+      const reader = read.getReader();
+      const chunk = new Uint8Array(65536).fill(1);
+      for (let i = 0; i < 3200; i++) {
+        const written = writer.write(chunk);
+        for (let left = chunk.length; left > 0; ) left -= (await reader.read()).value.length;
+        await written;
+      }
+      retained.push(unread);
+      ctx.waitUntil(scheduler.wait(600000));
     }
     if (url.pathname === "/heap") {
       for (let i = 0; i < 300; i++) retained.push(new Array(131072).fill(1.5));
