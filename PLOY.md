@@ -143,7 +143,7 @@ Worker or its requests:
 | `stopped dynamic Worker at its memory limit` | `cause` is `heap`, `external` or `total` |
 | `paused dynamic Worker after repeated stops at its memory limit` | With `stops` and `pauseSeconds` |
 | `canceled background work of a dynamic Worker that nothing uses any more` | See below |
-| `Worker reached the heap limit; the process cannot continue` (ERROR) | V8 is about to end the process; also for Workers without a limit and for static ones |
+| `Worker reached the heap limit; the process ends if it cannot free memory` (ERROR) | V8 is about to end the process, often logged twice; also for Workers without a limit and for static ones |
 
 Copies stay on a list from loading until nothing uses them. This also changes what happens to
 `waitUntil()` work of a copy that was removed from the cache: upstream cancels it as soon as the

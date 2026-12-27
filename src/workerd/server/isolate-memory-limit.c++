@@ -152,8 +152,9 @@ size_t IsolateMemoryLimit::nearHeapLimit(v8::Isolate* isolate, size_t currentLim
     terminate(isolate);
     return currentLimit + HEAP_HEADROOM;
   }
+  // V8 may ask again after a last garbage collection, which can still save the process.
   KJ_LOG(ERROR,
-      kj::str("Worker reached the heap limit; the process cannot continue; ", label,
+      kj::str("Worker reached the heap limit; the process ends if it cannot free memory; ", label,
           "; memoryUsage = ", usedHeap, "; heapLimit = ", currentLimit));
   return currentLimit;
 }

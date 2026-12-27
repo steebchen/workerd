@@ -104,8 +104,8 @@ PID=$!
 sleep 1
 curl -s --max-time 60 -o /dev/null http://127.0.0.1:8082/
 wait $PID
-check "a Worker from the config is named before the process ends" \
-	"$(grep -c 'Worker reached the heap limit; the process cannot continue; name = static-hog;' "$LOG")" "1"
+holds "a Worker from the config is named before the process ends" \
+	"$(grep -c 'Worker reached the heap limit; the process ends if it cannot free memory; name = static-hog;' "$LOG")" -ge 1
 
 rm -r "$OUT"
 exit $fail
