@@ -5685,6 +5685,8 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     kj::Rc<IsolateMemoryLimit> memoryLimit;
     kj::Maybe<kj::Rc<WorkerService>> service;  // null if still starting up
     size_t retainedSourceSize = 0;
+    // The app's callback has returned the code.
+    bool sourceFetched = false;
 
     bool cached = false;
     kj::TimePoint loadedAt;
@@ -6182,6 +6184,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) {
       auto source = co_await fetchSource();
       co_await source.ensureAllResolved();
+      worker->sourceFetched = true;
       worker->retainedSourceSize = source.estimatedRetainedSize;
       static const kj::HashMap<kj::String, ActorConfig> EMPTY_ACTOR_CONFIGS;
 
@@ -6455,9 +6458,13 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
 void Server::WorkerLoaderNamespace::retainWhileStarting(kj::Rc<WorkerStubImpl>& stub) {
   auto selfRef = stub.addRef();
-  startupTasks.add(
-      stub->whenStartupDone().then([prevent = kj::mv(selfRef)]() { /* prevent dropped here */ },
-          [](kj::Exception&&) { /* startup failed; prevent dropped here */ }));
+  startupTasks.add(stub->whenStartupDone()
+                       .then([]() {}, [this, &stub = *stub](kj::Exception&&) {
+    // If the app could not provide the code, the next request may have more luck. A Worker that
+    // failed to start stays, as it would fail again, and would run its startup for every request.
+    auto& worker = stub.getWorker();
+    if (!worker.sourceFetched) dropFromCache(worker);
+  }).attach(kj::mv(selfRef)));
 }
 
 void Server::unlinkWorkerLoaders() {

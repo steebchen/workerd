@@ -87,6 +87,10 @@ soft memory budget per loader binding:
   droppedWorkers = <count>; droppedMemory = <bytes>`. Count these per `name` to spot a Worker that
   is evicted and reloaded repeatedly. The last two are the copies that were removed from the cache
   and are still in use: evicting others cannot free that memory.
+- A Worker whose code callback fails is not kept: requests that wait for this load get the error, and
+  the next `loader.get()` for that name calls the callback again. Upstream keeps the failure for the
+  life of the process. A Worker that was fetched but fails to start is still kept, as its startup
+  would otherwise run again for every request.
 - Zero (the default) keeps upstream's unbounded behavior. Bindings that share an `id` must use the
   same budget. Unnamed (`loader.load()`) Workers are not cached and not counted.
 - Implementation: `WorkerLoaderNamespace` in `src/workerd/server/server.c++`. Tests:
