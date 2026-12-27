@@ -140,6 +140,38 @@ the worker's memory grew with every request that did so. Frames now trace their 
   captured frame needs them) and `ploy/smoke-test/async-context.mjs`, which `run.sh` starts. It sends
   requests to a tenant shaped like a Next.js server and fails when its heap grows.
 
+## Pending stream reads are traced
+
+A read of a `ReadableStream` that nothing answers was held with a strong handle. Its promise reaches
+the reader and the stream, so a stream that was abandoned with a read pending was never collected,
+nor anything its source reached. Pending reads are now traced through the controller that can answer
+them. Backported from upstream:
+
+- `612c95ac8` "Add jsg::TracedOwn so visited handles survive their owner moving"
+- `4ce968ae1` "Reject refcounted types in jsg::TracedOwn"
+- `04995b93c` "Make pending reads strong on cancel and guard TracedOwn moves in GC"
+- `1903eeea6` "Log TracedOwn moves during GC finalization in release builds"
+- `afc96a0af` "Remove the gc-complete-tracing autogate" (first released in v1.20261217.1)
+
+Different from upstream:
+
+- There is no autogate. The change is always on, as it is upstream since the last commit.
+- Upstream rewrote how a queue closes (`bc7398b21`) before these commits. This base has the older
+  code, so `ReadableImpl::close()` and `doError()` also make pending reads strong before they drop
+  the queue, and `ConsumerImpl::cancel()` and `cancelPendingReads()` take the reads out before they
+  settle them, in the order upstream uses.
+- Only the reads of the stream queues use `jsg::TracedOwn`. Upstream also moved other places to it
+  that already held their handles safely, and added a clang-tidy check for new ones.
+
+Take upstream's version when moving to v1.20261217.1 or later.
+
+Tests: `tracing-test.c++`, `memory-test.c++` and `streams-pending-gc-test.js` from upstream,
+`streams-pending-settle-gc-test.js` (reads that are answered late, canceled, errored or released
+after a collection still settle, and abandoned ones are collected) and the `abandoned read` case of
+`ploy/smoke-test/async-context.mjs`. `.github/workflows/ploy-asan.yml` runs the stream and tracing
+tests with AddressSanitizer, some of them with a collection at every await, for pull requests that
+touch this code.
+
 ## Releasing
 
 1. Rebase `ploy/main` onto the upstream release tag (`git rebase v1.YYYYMMDD.N`) and push it. The

@@ -1132,6 +1132,9 @@ bool ReadableImpl<Self>::canCloseOrEnqueue() {
 // and trigger the cancel algorithm.
 template <typename Self>
 void ReadableImpl<Self>::doCancel(jsg::Lock& js, jsg::Ref<Self> self, jsg::JsValue reason) {
+  // Dropping the queue leaves any reads it didn't settle unvisited, and the cancel algorithm can
+  // run a GC.
+  state.whenActive([](Queue& queue) { queue.makePendingReadsStrong(); });
   state.template transitionTo<StreamStates::Closed>();
 
   auto onSuccess =
@@ -1181,6 +1184,8 @@ void ReadableImpl<Self>::close(jsg::Lock& js) {
 
   queue.close(js);
 
+  // A GC while the queue closed can have visited reads again, see doCancel().
+  state.whenActive([](Queue& queue) { queue.makePendingReadsStrong(); });
   state.template transitionTo<StreamStates::Closed>();
   doClose(js);
 }
@@ -1201,6 +1206,8 @@ void ReadableImpl<Self>::doError(jsg::Lock& js, jsg::JsValue reason) {
 
   auto& queue = state.template getUnsafe<Queue>();
   queue.error(js, reason);
+  // See close().
+  state.whenActive([](Queue& queue) { queue.makePendingReadsStrong(); });
   state.template transitionTo<StreamStates::Errored>(reason.addRef(js));
   algorithms.clear();
 }
