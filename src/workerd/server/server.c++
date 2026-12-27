@@ -3479,18 +3479,23 @@ class SequentialSpanSubmitter final: public SpanSubmitter {
   kj::EntropySource& entropySource;
 };
 
-// IsolateLimitEnforcer that enforces no limits, except an optional CPU limit on startup and dynamic
-// imports for dynamically-loaded workers (`WorkerCode.limits.startupCpuMs`).
+// IsolateLimitEnforcer that enforces no limits, except for dynamically-loaded workers: an optional
+// CPU limit on startup and dynamic imports (`WorkerCode.limits.startupCpuMs`), and the memory limit
+// of their Worker Loader (`workerMemoryLimitBytes`).
 class NullIsolateLimitEnforcer final: public IsolateLimitEnforcer {
  public:
-  explicit NullIsolateLimitEnforcer(kj::Maybe<kj::Duration> startupCpuLimit = kj::none)
-      : startupCpuLimit(startupCpuLimit) {}
+  NullIsolateLimitEnforcer(
+      kj::Maybe<kj::Duration> startupCpuLimit, kj::Rc<IsolateMemoryLimit> memoryLimit)
+      : startupCpuLimit(startupCpuLimit),
+        memoryLimit(kj::mv(memoryLimit)) {}
 
   v8::Isolate::CreateParams getCreateParams() override {
-    return {};
+    return memoryLimit->getCreateParams();
   }
 
-  void customizeIsolate(v8::Isolate* isolate) override {}
+  void customizeIsolate(v8::Isolate* isolate) override {
+    memoryLimit->watch(isolate);
+  }
 
   ActorCacheSharedLruOptions getActorCacheLruOptions() override {
     // TODO(someday): Make this configurable?
@@ -3507,17 +3512,17 @@ class NullIsolateLimitEnforcer final: public IsolateLimitEnforcer {
 
   kj::Own<void> enterStartupJs(
       jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const override {
-    return enterStartupCpuLimit(lock, startupCpuLimit, limitErrorOrTime);
+    return enterStartup(lock, limitErrorOrTime);
   }
 
   kj::Own<void> enterStartupPython(
       jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const override {
-    return enterStartupCpuLimit(lock, startupCpuLimit, limitErrorOrTime);
+    return enterStartup(lock, limitErrorOrTime);
   }
 
   kj::Own<void> enterDynamicImportJs(
       jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const override {
-    return enterStartupCpuLimit(lock, startupCpuLimit, limitErrorOrTime);
+    return enterStartup(lock, limitErrorOrTime);
   }
 
   kj::Own<void> enterLoggingJs(
@@ -3533,7 +3538,8 @@ class NullIsolateLimitEnforcer final: public IsolateLimitEnforcer {
   void completedRequest(kj::StringPtr id) const override {}
 
   bool exitJs(jsg::Lock& lock) const override {
-    return false;
+    memoryLimit->clearPendingTermination(lock.v8Isolate);
+    return memoryLimit->isExceeded();
   }
 
   void reportMetrics(IsolateObserver& isolateMetrics) const override {}
@@ -3544,7 +3550,7 @@ class NullIsolateLimitEnforcer final: public IsolateLimitEnforcer {
   }
 
   bool hasExcessivelyExceededHeapLimit() const override {
-    return false;
+    return memoryLimit->isExceeded();
   }
 
   const TrackedWasmInstanceList& getTrackedWasmInstances() const override {
@@ -3553,6 +3559,16 @@ class NullIsolateLimitEnforcer final: public IsolateLimitEnforcer {
 
  private:
   kj::Maybe<kj::Duration> startupCpuLimit;
+  // The interface is const because callers only hold the isolate lock.
+  mutable kj::Rc<IsolateMemoryLimit> memoryLimit;
+
+  kj::Own<void> enterStartup(
+      jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const {
+    auto cpuScope = enterStartupCpuLimit(lock, startupCpuLimit, limitErrorOrTime);
+    if (memoryLimit->getLimit() == kj::none) return cpuScope;
+    return memoryLimit->enterStartup(lock, limitErrorOrTime).attach(kj::mv(cpuScope));
+  }
+
   TrackedWasmInstanceList trackedWasmInstances;
 };
 
@@ -4283,15 +4299,27 @@ class Server::WorkerService final: public Service,
     defaultCpuLimitMs = ms;
   }
 
+  // Memory limit of this Worker's isolate, which ends its requests when it is exceeded.
+  void setMemoryLimit(kj::Rc<IsolateMemoryLimit> limit) {
+    memoryLimit = kj::mv(limit);
+  }
+
+  // Resolves once no waitUntil() work is left. Only one caller may wait at a time.
+  kj::Promise<void> whenBackgroundTasksDone() {
+    return waitUntilTasks.onEmpty();
+  }
+
  private:
   class EntrypointService;
 
   kj::Maybe<uint32_t> defaultCpuLimitMs;
+  kj::Maybe<kj::Rc<IsolateMemoryLimit>> memoryLimit;
 
   // Every request measures its CPU time (reported to tail workers as `cpuTime`); only requests
   // with a limit are cut off.
   kj::Own<LimitEnforcer> makeLimitEnforcer(kj::Maybe<uint32_t> cpuLimitMs) {
-    return newCpuLimitEnforcer(cpuLimitMs.map([](uint32_t ms) { return ms * kj::MILLISECONDS; }));
+    return newCpuLimitEnforcer(cpuLimitMs.map([](uint32_t ms) { return ms * kj::MILLISECONDS; }),
+        memoryLimit.map([](kj::Rc<IsolateMemoryLimit>& limit) { return limit.addRef(); }));
   }
 
   // `SelfTokenFactory` for a static (non-dynamic) worker entrypoint. This is a little wonky
@@ -4834,16 +4862,27 @@ class Server::WorkerService final: public Service,
       kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) override;
 
  public:
-  size_t getCurrentMemoryUsage() const {
+  struct MemoryUsage {
+    size_t heap;
+    size_t external;
+  };
+
+  MemoryUsage getCurrentMemoryUsage() const {
     return worker->runInLockScope(
-        Worker::Lock::TakeSynchronously(kj::none), [](Worker::Lock& lock) {
+        Worker::Lock::TakeSynchronously(kj::none), [](Worker::Lock& lock) -> MemoryUsage {
       auto* isolate = lock.getIsolate();
-      auto externalMemory = isolate->GetExternalMemory();
-      auto heapMemory = isolate->GetHeapSize();
-      auto positiveExternalMemory = externalMemory > 0 ? static_cast<size_t>(externalMemory) : 0u;
-      size_t maxMemory = kj::maxValue;
-      return positiveExternalMemory > maxMemory - heapMemory ? maxMemory
-                                                             : heapMemory + positiveExternalMemory;
+      auto external = isolate->GetExternalMemory();
+      return {
+        .heap = isolate->GetHeapSize(),
+        .external = external > 0 ? static_cast<size_t>(external) : 0u,
+      };
+    });
+  }
+
+  // Runs a full garbage collection, including the buffers it finds.
+  void collectGarbage() const {
+    worker->runInLockScope(Worker::Lock::TakeSynchronously(kj::none), [](Worker::Lock& lock) {
+      lock.getIsolate()->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
     });
   }
 
@@ -5007,10 +5046,19 @@ struct FutureActorClassChannel {
   }
 };
 
+// Memory settings of a Worker Loader binding; see workerd.capnp. Zero means unlimited.
+struct WorkerLoaderMemoryLimits {
+  uint64_t maxCachedMemoryBytes = 0;
+  uint64_t workerMemoryBudgetBytes = 0;
+  uint64_t workerMemoryLimitBytes = 0;
+
+  bool operator==(const WorkerLoaderMemoryLimits&) const = default;
+};
+
 struct FutureWorkerLoaderChannel {
   kj::String name;  // for error logging, not necessarily unique
   kj::Maybe<kj::String> id;
-  uint64_t maxCachedMemoryBytes;
+  WorkerLoaderMemoryLimits memoryLimits;
 };
 
 static kj::Maybe<WorkerdApi::Global> createBinding(kj::StringPtr workerName,
@@ -5382,7 +5430,17 @@ static kj::Maybe<WorkerdApi::Global> createBinding(kj::StringPtr workerName,
       auto loaderConf = binding.getWorkerLoader();
 
       FutureWorkerLoaderChannel channel;
-      channel.maxCachedMemoryBytes = loaderConf.getMaxCachedMemoryBytes();
+      channel.memoryLimits = {
+        .maxCachedMemoryBytes = loaderConf.getMaxCachedMemoryBytes(),
+        .workerMemoryBudgetBytes = loaderConf.getWorkerMemoryBudgetBytes(),
+        .workerMemoryLimitBytes = loaderConf.getWorkerMemoryLimitBytes(),
+      };
+      if (channel.memoryLimits.workerMemoryLimitBytes != 0 &&
+          channel.memoryLimits.workerMemoryLimitBytes <
+              channel.memoryLimits.workerMemoryBudgetBytes) {
+        errorReporter.addError(kj::str("Worker loader binding \"", bindingName,
+            "\" has a workerMemoryLimitBytes below its workerMemoryBudgetBytes."));
+      }
       if (loaderConf.hasId()) {
         channel.name = kj::str(loaderConf.getId());
         channel.id = kj::str(channel.name);
@@ -5490,29 +5548,48 @@ struct Server::WorkerDef {
 
   // CPU limit on startup and dynamic imports, from a dynamic worker's `limits.startupCpuMs`.
   kj::Maybe<uint32_t> startupCpuLimitMs;
+
+  // Memory limit of a dynamic worker's isolate, from its Worker Loader.
+  kj::Maybe<kj::Rc<IsolateMemoryLimit>> memoryLimit;
 };
 
 class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet::ErrorHandler {
  public:
-  WorkerLoaderNamespace(Server& server, kj::String namespaceName, uint64_t maxCachedMemoryBytes)
+  WorkerLoaderNamespace(
+      Server& server, kj::String namespaceName, WorkerLoaderMemoryLimits memoryLimits)
       : server(server),
         namespaceName(kj::mv(namespaceName)),
-        maxCachedMemoryBytes(maxCachedMemoryBytes),
-        startupTasks(*this) {}
+        memoryLimits(memoryLimits),
+        startupTasks(*this),
+        retireTasks(*this) {}
 
-  uint64_t getMaxCachedMemoryBytes() const {
-    return maxCachedMemoryBytes;
+  const WorkerLoaderMemoryLimits& getMemoryLimits() const {
+    return memoryLimits;
   }
 
   void unlink() {
     unlinked = true;
-    for (auto& isolate: isolates) {
-      isolate.value.stub->unlink();
+    monitorTask = kj::none;
+    retireTasks.clear();
+
+    // Unlinking a Worker can release stubs of others, so mark all of them first.
+    auto workers = snapshotLiveWorkers();
+    for (auto& worker: workers) {
+      worker->unlinked = true;
+      worker->memoryLimit->clearOnStopped();
     }
+    for (auto& worker: workers) {
+      KJ_IF_SOME(service, worker->service) {
+        service->unlink();
+      }
+    }
+    liveWorkers.clear();
   }
 
   kj::Own<WorkerStubChannel> loadIsolate(
       kj::Maybe<kj::String> name, kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) {
+    startMonitoring();
+
     KJ_IF_SOME(n, name) {
       KJ_IF_SOME(existing, isolates.find(n)) {
         existing.lastUsed = stepLiveliness();
@@ -5522,9 +5599,22 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       // This name isn't actually used in any maps nor is it ever revealed back to the app, but it
       // may be used in error logs.
       auto isolateName = kj::str(namespaceName, ':', n);
+
+      if (isPaused(n)) {
+        // Hand out a stub that fails, without keeping it: the next call checks again.
+        auto stub = kj::rc<WorkerStubImpl>(*this, server, kj::mv(isolateName),
+            newLiveWorker(kj::none), []() -> kj::Promise<DynamicWorkerSource> {
+          return memoryLimitExceeded("Worker exceeded memory limit repeatedly and is paused."_kj);
+        });
+        retainWhileStarting(stub);
+        return kj::mv(stub).toOwn();
+      }
+
       auto mapKey = kj::str(n);
+      auto worker = newLiveWorker(kj::str(n));
+      worker->cached = true;
       auto stub = kj::rc<WorkerStubImpl>(
-          *this, server, kj::mv(isolateName), kj::str(mapKey), kj::mv(fetchSource));
+          *this, server, kj::mv(isolateName), kj::mv(worker), kj::mv(fetchSource));
       auto result = stub.addRef().toOwn();
       isolates.insert(kj::mv(mapKey),
           CachedIsolate{.stub = stub.addRef(), .lastUsed = stepLiveliness(), .memoryUsage = 0});
@@ -5532,8 +5622,8 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       return result;
     } else {
       auto isolateName = kj::str(namespaceName, ":dynamic:", randomUUID(server.entropySource));
-      auto stub =
-          kj::rc<WorkerStubImpl>(*this, server, kj::mv(isolateName), kj::none, kj::mv(fetchSource));
+      auto stub = kj::rc<WorkerStubImpl>(
+          *this, server, kj::mv(isolateName), newLiveWorker(kj::none), kj::mv(fetchSource));
       // Unnamed workers have no entry in the isolates map, so the JS-side
       // IoOwn would be the sole owner. Retain an extra ref so that GC of the
       // JS handle during the getCode re-entry callback cannot destroy the
@@ -5547,16 +5637,85 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   }
 
  private:
-  Server& server;
-  kj::String namespaceName;
-  uint64_t maxCachedMemoryBytes;
+  // How often the memory of all copies is checked.
+  static constexpr kj::Duration MEMORY_CHECK_INTERVAL = 5 * kj::SECONDS;
+  // At most this often, a copy is garbage collected to find out what it really holds.
+  static constexpr kj::Duration FORCED_GC_INTERVAL = 60 * kj::SECONDS;
+  // How long waitUntil() work of a copy may go on after nothing else uses the copy any more.
+  static constexpr kj::Duration MAX_BACKGROUND_TIME = 10 * kj::MINUTES;
+  // Stops of the same name within this time of each other count as repeated.
+  static constexpr kj::Duration REPEATED_STOP_WINDOW = 10 * kj::MINUTES;
+  // Pause after the second stop in a row; it doubles with every further one.
+  static constexpr kj::Duration MIN_PAUSE = 5 * kj::SECONDS;
+  static constexpr kj::Duration MAX_PAUSE = 60 * kj::SECONDS;
 
   class WorkerStubImpl;
+
+  // One copy of a dynamic Worker, from when it starts to load until nothing uses it any more. A
+  // name can have several: a copy that was removed from the cache lives on while a stub, request,
+  // stream or waitUntil() task still uses it.
+  struct LiveWorker final: public kj::Refcounted {
+    LiveWorker(uint64_t id,
+        kj::Maybe<kj::String> name,
+        kj::Rc<IsolateMemoryLimit> memoryLimit,
+        kj::TimePoint loadedAt)
+        : id(id),
+          name(kj::mv(name)),
+          memoryLimit(kj::mv(memoryLimit)),
+          loadedAt(loadedAt),
+          nextForcedGc(loadedAt) {}
+    ~LiveWorker() noexcept(false) {
+      memoryLimit->clearOnStopped();
+    }
+
+    kj::Rc<LiveWorker> addRef() {
+      return addRefToThis();
+    }
+
+    const uint64_t id;
+    // Name in the cache. None for unnamed dynamic isolates.
+    const kj::Maybe<kj::String> name;
+    kj::Rc<IsolateMemoryLimit> memoryLimit;
+    kj::Maybe<kj::Rc<WorkerService>> service;  // null if still starting up
+    size_t retainedSourceSize = 0;
+
+    bool cached = false;
+    kj::TimePoint loadedAt;
+    kj::Maybe<kj::TimePoint> droppedAt;
+
+    // As of the last measurement.
+    size_t memoryUsage = 0;
+    bool warned = false;
+    // Set while memory is above what the copy may use: the number of full garbage collections when
+    // that was first seen.
+    kj::Maybe<uint> fullGcCountWhenHigh;
+    kj::TimePoint nextForcedGc;
+
+    // The namespace is gone, or about to be.
+    bool unlinked = false;
+  };
+
   struct CachedIsolate {
     kj::Rc<WorkerStubImpl> stub;
     uint64_t lastUsed;
     size_t memoryUsage;
   };
+
+  // Names that were stopped at their memory limit lately.
+  struct StopRecord {
+    uint count = 0;
+    kj::TimePoint lastStop;
+    kj::TimePoint pausedUntil;
+  };
+
+  Server& server;
+  kj::String namespaceName;
+  WorkerLoaderMemoryLimits memoryLimits;
+
+  kj::HashMap<uint64_t, kj::Rc<LiveWorker>> liveWorkers;
+  uint64_t nextWorkerId = 0;
+  kj::HashMap<kj::String, StopRecord> stops;
+
   kj::HashMap<kj::String, CachedIsolate> isolates;
   uint64_t nextLiveliness = 0;
   uint64_t totalCachedMemory = 0;
@@ -5568,49 +5727,100 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     return nextLiveliness++;
   }
 
-  void touchIsolate(kj::StringPtr name, WorkerStubImpl& stub) {
-    if (unlinked) return;
-    KJ_IF_SOME(entry, isolates.find(name)) {
-      if (&*entry.stub == &stub) {
-        entry.lastUsed = stepLiveliness();
+  static size_t saturatingAdd(size_t a, size_t b) {
+    size_t max = kj::maxValue;
+    return b > max - a ? max : a + b;
+  }
+
+  kj::Rc<LiveWorker> newLiveWorker(kj::Maybe<kj::String> name) {
+    kj::StringPtr logName = "(unnamed)"_kj;
+    KJ_IF_SOME(n, name) {
+      logName = n;
+    }
+    kj::Maybe<size_t> limit;
+    if (memoryLimits.workerMemoryLimitBytes != 0) {
+      limit = static_cast<size_t>(memoryLimits.workerMemoryLimitBytes);
+    }
+    auto memoryLimit = kj::rc<IsolateMemoryLimit>(
+        kj::str("namespace = ", namespaceName, "; name = ", logName), limit);
+
+    auto worker =
+        kj::rc<LiveWorker>(nextWorkerId++, kj::mv(name), kj::mv(memoryLimit), server.timer.now());
+    if (unlinked) {
+      worker->unlinked = true;
+      return worker;
+    }
+    // Cleared by unlink() and by the destructor of the LiveWorker, so neither pointer can dangle.
+    worker->memoryLimit->setOnStopped(
+        [this, &worker = *worker]() { stoppedAtMemoryLimit(worker); });
+    liveWorkers.insert(worker->id, worker.addRef());
+    return worker;
+  }
+
+  kj::Array<kj::Rc<LiveWorker>> snapshotLiveWorkers() {
+    return KJ_MAP(entry, liveWorkers) { return entry.value.addRef(); };
+  }
+
+  // The cache entry of this very copy. A newer one may have been loaded under the same name.
+  kj::Maybe<CachedIsolate&> findCached(LiveWorker& worker) {
+    if (!worker.cached) return kj::none;
+    KJ_IF_SOME(name, worker.name) {
+      KJ_IF_SOME(entry, isolates.find(name)) {
+        if (entry.stub->isStubOf(worker)) return entry;
       }
+    }
+    return kj::none;
+  }
+
+  void touchIsolate(LiveWorker& worker) {
+    KJ_IF_SOME(entry, findCached(worker)) {
+      entry.lastUsed = stepLiveliness();
     }
   }
 
-  void updateMemoryUsage(kj::StringPtr name, WorkerStubImpl& stub, size_t memoryUsage) {
-    if (unlinked) return;
-    KJ_IF_SOME(entry, isolates.find(name)) {
-      if (&*entry.stub != &stub) return;
-
+  WorkerService::MemoryUsage measure(LiveWorker& worker, WorkerService& service) {
+    auto usage = service.getCurrentMemoryUsage();
+    worker.memoryUsage =
+        saturatingAdd(saturatingAdd(usage.heap, usage.external), worker.retainedSourceSize);
+    KJ_IF_SOME(entry, findCached(worker)) {
       KJ_ASSERT(totalCachedMemory >= entry.memoryUsage);
       totalCachedMemory -= entry.memoryUsage;
-      entry.memoryUsage = memoryUsage;
-      uint64_t maxMemory = kj::maxValue;
-      if (memoryUsage > maxMemory - totalCachedMemory) {
-        totalCachedMemory = kj::maxValue;
-      } else {
-        totalCachedMemory += memoryUsage;
-      }
+      entry.memoryUsage = worker.memoryUsage;
+      totalCachedMemory = saturatingAdd(totalCachedMemory, worker.memoryUsage);
       evictIfNeeded();
+    }
+    return usage;
+  }
+
+  // Called whenever a request of the copy ends.
+  void requestFinished(LiveWorker& worker) {
+    if (!worker.cached) return;
+    KJ_IF_SOME(service, worker.service) {
+      measure(worker, *service);
     }
   }
 
-  void removeIsolate(kj::StringPtr name, WorkerStubImpl& stub) {
-    // This is called by abortIsolate(). Check identity because an evicted stub may outlive the
-    // cache entry and a newer isolate may have since been loaded under the same name.
-    KJ_IF_SOME(entry, isolates.find(name)) {
-      if (&*entry.stub == &stub) {
-        KJ_ASSERT(totalCachedMemory >= entry.memoryUsage);
-        totalCachedMemory -= entry.memoryUsage;
-        isolates.erase(name);
-      }
+  // Returns false if this copy is not in the cache. The caller must hold a reference to `worker`.
+  bool dropFromCache(LiveWorker& worker) {
+    KJ_IF_SOME(entry, findCached(worker)) {
+      KJ_ASSERT(totalCachedMemory >= entry.memoryUsage);
+      totalCachedMemory -= entry.memoryUsage;
+      worker.cached = false;
+      worker.droppedAt = server.timer.now();
+      // A copy that lives on is worth another warning.
+      worker.warned = false;
+      // Destroyed only once the cache is consistent again.
+      auto stub = kj::mv(entry.stub);
+      isolates.erase(KJ_ASSERT_NONNULL(worker.name));
+      return true;
     }
+    return false;
   }
 
   void evictIfNeeded() {
-    if (maxCachedMemoryBytes == 0) return;
+    if (memoryLimits.maxCachedMemoryBytes == 0) return;
 
-    while (totalCachedMemory > maxCachedMemoryBytes && isolates.size() > 0) {
+    while (totalCachedMemory > memoryLimits.maxCachedMemoryBytes && isolates.size() > 0) {
       auto* oldest = &*isolates.begin();
       for (auto& entry: isolates) {
         if (entry.value.lastUsed < oldest->value.lastUsed) {
@@ -5618,30 +5828,203 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         }
       }
 
-      auto name = kj::str(oldest->key);
+      auto worker = oldest->value.stub->getWorker().addRef();
       auto memoryUsage = oldest->value.memoryUsage;
-      KJ_ASSERT(totalCachedMemory >= memoryUsage);
-      totalCachedMemory -= memoryUsage;
+      KJ_ASSERT(dropFromCache(*worker));
+      auto name = KJ_ASSERT_NONNULL(worker->name).asPtr();
+
+      // Copies that are still in use hold memory that evicting others cannot free.
+      size_t droppedWorkers = 0;
+      size_t droppedMemory = 0;
+      for (auto& entry: liveWorkers) {
+        if (entry.value->droppedAt != kj::none) {
+          ++droppedWorkers;
+          droppedMemory = saturatingAdd(droppedMemory, entry.value->memoryUsage);
+        }
+      }
+
       TRACE_EVENT("workerd", "WorkerLoaderNamespace::evict", "namespace", namespaceName.cStr(),
           "deployment", name.cStr(), "memoryUsage", memoryUsage, "totalCachedMemory",
-          totalCachedMemory, "maxCachedMemory", maxCachedMemoryBytes);
+          totalCachedMemory, "maxCachedMemory", memoryLimits.maxCachedMemoryBytes);
       // WARNING so that it shows at the default log level: embedders size the budget from these.
       KJ_LOG(WARNING,
           kj::str("evicted dynamic Worker from loader cache; namespace = ", namespaceName,
               "; name = ", name, "; memoryUsage = ", memoryUsage, "; totalCachedMemory = ",
-              totalCachedMemory, "; maxCachedMemory = ", maxCachedMemoryBytes));
-      isolates.erase(name);
+              totalCachedMemory, "; maxCachedMemory = ", memoryLimits.maxCachedMemoryBytes,
+              "; droppedWorkers = ", droppedWorkers, "; droppedMemory = ", droppedMemory));
     }
+  }
+
+  // Called when nothing but waitUntil() work can still use the copy.
+  void retire(kj::Rc<LiveWorker> worker) {
+    if (worker->service == kj::none) {
+      liveWorkers.erase(worker->id);
+    } else {
+      retireTasks.add(retireWhenDone(kj::mv(worker)));
+    }
+  }
+
+  kj::Promise<void> retireWhenDone(kj::Rc<LiveWorker> worker) {
+    // Leave the current turn of the event loop. Worker stubs are typically destroyed while some
+    // other isolate is current, and so we cannot enter the dynamic worker's isolate to tear it down.
+    // It's even possible that the stub is held by an IoContext that is inside the dynamic isolate
+    // itself (particularly happens when using ctx.restore()) in which case unlinking it
+    // synchronously would likely lead to promise self-cancellation.
+    co_await kj::yield();
+
+    auto& service = *KJ_ASSERT_NONNULL(worker->service);
+    bool done = co_await service.whenBackgroundTasksDone().then([]() {
+      return true;
+    }).exclusiveJoin(server.timer.afterDelay(MAX_BACKGROUND_TIME).then([]() { return false; }));
+    if (!done) {
+      KJ_LOG(WARNING,
+          kj::str("canceled background work of a dynamic Worker that nothing uses any more; ",
+              worker->memoryLimit->getLabel()));
+    }
+    service.unlink();
+    liveWorkers.erase(worker->id);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Memory of each Worker
+
+  void startMonitoring() {
+    if (monitorTask != kj::none || unlinked || memoryLimits == WorkerLoaderMemoryLimits{}) return;
+    monitorTask = monitorMemory().eagerlyEvaluate(
+        [](kj::Exception&& exception) { KJ_LOG(ERROR, exception); });
+  }
+
+  kj::Promise<void> monitorMemory() {
+    for (;;) {
+      co_await server.timer.afterDelay(MEMORY_CHECK_INTERVAL);
+      // Checking one copy can release others.
+      for (auto& worker: snapshotLiveWorkers()) {
+        KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() { checkMemory(*worker); })) {
+          KJ_LOG(ERROR, "could not check the memory of a dynamic Worker", exception);
+        }
+      }
+      stops.eraseAll([now = server.timer.now()](kj::String&, StopRecord& record) {
+        return now - record.lastStop > REPEATED_STOP_WINDOW;
+      });
+    }
+  }
+
+  void checkMemory(LiveWorker& worker) {
+    // Usually done as soon as the request that hit the limit leaves JavaScript.
+    worker.memoryLimit->settle();
+    if (worker.memoryLimit->isExceeded()) return;
+
+    auto& service = *KJ_UNWRAP_OR_RETURN(worker.service);
+    auto live = liveMemory(worker, measure(worker, service));
+
+    uint64_t budget = memoryLimits.workerMemoryBudgetBytes;
+    uint64_t limit = memoryLimits.workerMemoryLimitBytes;
+
+    auto warnAt = (budget != 0 ? budget : limit) / 2;
+    if (warnAt != 0 && live >= warnAt && !worker.warned) {
+      worker.warned = true;
+      KJ_LOG(WARNING,
+          kj::str("dynamic Worker memory is high; ", describe(worker, live),
+              "; memoryBudget = ", budget, "; memoryLimit = ", limit));
+    }
+
+    // Only a cached copy can be dropped. What is left of the others can only be stopped.
+    auto allowed = worker.cached && budget != 0 ? budget : limit;
+    if (allowed == 0 || live <= allowed) {
+      worker.fullGcCountWhenHigh = kj::none;
+      return;
+    }
+
+    // Give it until the next check to hand the memory back, then make sure it is not just garbage.
+    // V8 has done that already if the heap alone is too large, and still was after a collection
+    // since. Otherwise collect now.
+    auto fullGcCount = worker.memoryLimit->getFullGcCount();
+    KJ_IF_SOME(before, worker.fullGcCountWhenHigh) {
+      auto heap = worker.memoryLimit->getHeapAfterFullGc().orDefault(0);
+      if (heap <= allowed || fullGcCount == before) {
+        auto now = server.timer.now();
+        if (now < worker.nextForcedGc) return;
+        worker.nextForcedGc = now + FORCED_GC_INTERVAL;
+        service.collectGarbage();
+        live = liveMemory(worker, measure(worker, service));
+      }
+    } else {
+      worker.fullGcCountWhenHigh = fullGcCount;
+      return;
+    }
+
+    if (limit != 0 && live > limit) {
+      worker.memoryLimit->stop("total"_kj, live);
+      worker.memoryLimit->settle();
+    } else if (budget != 0 && live > budget && worker.cached) {
+      KJ_LOG(WARNING,
+          kj::str("dropped dynamic Worker over its memory budget; ", describe(worker, live),
+              "; memoryBudget = ", budget));
+      dropFromCache(worker);
+    }
+  }
+
+  // Memory that is in use, without garbage on the heap that V8 has not collected yet.
+  static size_t liveMemory(LiveWorker& worker, WorkerService::MemoryUsage usage) {
+    auto heap = kj::min(usage.heap, worker.memoryLimit->getHeapAfterFullGc().orDefault(usage.heap));
+    return saturatingAdd(saturatingAdd(heap, usage.external), worker.retainedSourceSize);
+  }
+
+  kj::String describe(LiveWorker& worker, size_t memoryUsage) {
+    auto now = server.timer.now();
+    kj::String dropped;
+    KJ_IF_SOME(droppedAt, worker.droppedAt) {
+      dropped = kj::str("; droppedForSeconds = ", (now - droppedAt) / kj::SECONDS);
+    }
+    return kj::str(worker.memoryLimit->getLabel(), "; memoryUsage = ", memoryUsage,
+        "; ageSeconds = ", (now - worker.loadedAt) / kj::SECONDS, dropped);
+  }
+
+  void stoppedAtMemoryLimit(LiveWorker& worker) {
+    auto self = worker.addRef();
+    dropFromCache(worker);
+
+    KJ_IF_SOME(name, worker.name) {
+      auto now = server.timer.now();
+      auto& record = stops.findOrCreate(name, [&]() -> decltype(stops)::Entry {
+        return {kj::str(name), StopRecord{.lastStop = now, .pausedUntil = now}};
+      });
+      if (now - record.lastStop > REPEATED_STOP_WINDOW) record.count = 0;
+      record.lastStop = now;
+      if (++record.count > 1) {
+        auto pause = MIN_PAUSE;
+        for (uint i = 2; i < record.count && pause < MAX_PAUSE; i++) pause *= 2;
+        pause = kj::min(pause, MAX_PAUSE);
+        record.pausedUntil = now + pause;
+        KJ_LOG(WARNING,
+            kj::str("paused dynamic Worker after repeated stops at its memory limit; ",
+                worker.memoryLimit->getLabel(), "; stops = ", record.count,
+                "; pauseSeconds = ", pause / kj::SECONDS));
+      }
+    }
+  }
+
+  bool isPaused(kj::StringPtr name) {
+    KJ_IF_SOME(record, stops.find(name)) {
+      return server.timer.now() < record.pausedUntil;
+    }
+    return false;
   }
 
   // Holds tasks that keep WorkerStubImpl instances alive while their start() coroutines are
   // running. A named Worker may be evicted as soon as startup reports its initial memory usage.
   kj::TaskSet startupTasks;
 
+  // Copies that nothing but their own waitUntil() work uses any more. Not part of `server.tasks`,
+  // so that this work does not hold up a shutdown.
+  kj::TaskSet retireTasks;
+
+  kj::Maybe<kj::Promise<void>> monitorTask;
+
   void taskFailed(kj::Exception&& exception) override {
-    // Startup failures are already handled by the WorkerStubImpl's
-    // startupTask (callers get the exception when they await the stub).
-    // Nothing to do here.
+    // Startup failures are already handled by the WorkerStubImpl's startupTask (callers get the
+    // exception when they await the stub), so this can only come from retiring a copy.
+    KJ_LOG(ERROR, exception);
   }
 
   class NullGlobalOutboundChannel final: public IoChannelFactory::SubrequestChannel {
@@ -5676,12 +6059,18 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     WorkerStubImpl(WorkerLoaderNamespace& owner,
         Server& server,
         kj::String isolateName,
-        kj::Maybe<kj::String> cacheKey,
+        kj::Rc<LiveWorker> worker,
         kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource)
         : owner(owner),
-          cacheKey(kj::mv(cacheKey)),
-          startupTask(start(server, kj::mv(isolateName), kj::mv(fetchSource)).fork()),
-          cleanupTaskSet(server.tasks) {}
+          worker(kj::mv(worker)),
+          startupTask(start(server, kj::mv(isolateName), kj::mv(fetchSource))
+                          .catch_([memoryLimit = this->worker->memoryLimit.addRef()](
+                                      kj::Exception&& exception) -> kj::Promise<void> {
+                            // However running out of memory made startup fail, that is the reason to report.
+                            if (memoryLimit->isExceeded()) return memoryLimitExceeded();
+                            return kj::mv(exception);
+                          })
+                          .fork()) {}
 
     // Returns a branch of the startup task promise. Used by the namespace to
     // hold an extra reference to unnamed stubs until startup completes.
@@ -5690,27 +6079,18 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     }
 
     ~WorkerStubImpl() {
-      // Defer unlink and destruction of `WorkerService` to the next turn of the event loop. This
-      // is needed because worker stubs are typically destroyed while some other isolate is
-      // current, and so we cannot enter the dynamic worker's isolate to tear it down. It's even
-      // possible that the stub is held by an IoContext that is inside the dynamic isolate itself
-      // (particularly happens when using ctx.restore()) in which case unlinking it synchronously
-      // would likely lead to promise self-cancellation.
-      //
-      // However, don't do this if we're already unlinked, as in this case we're likely in the
-      // midst of destroying the `Server` and `cleanupTaskSet` may already be destroyed.
-      if (!unlinked) {
-        KJ_IF_SOME(s, service) {
-          cleanupTaskSet.add(kj::evalLater([service = kj::mv(s)]() mutable { service->unlink(); }));
-        }
+      // Once unlinked, the namespace may not exist any more.
+      if (!worker->unlinked) {
+        owner.retire(kj::mv(worker));
       }
     }
 
-    void unlink() {
-      KJ_IF_SOME(s, service) {
-        s->unlink();
-      }
-      unlinked = true;
+    bool isStubOf(LiveWorker& other) {
+      return worker.get() == &other;
+    }
+
+    LiveWorker& getWorker() {
+      return *worker;
     }
 
     kj::Rc<IoChannelFactory::SubrequestChannel> getEntrypointResolved(
@@ -5729,48 +6109,19 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
    private:
     WorkerLoaderNamespace& owner;
+    kj::Rc<LiveWorker> worker;
+    kj::ForkedPromise<void> startupTask;  // resolves when `worker->service` is non-null
 
-    // Name in the owner's cache. None for unnamed dynamic isolates.
-    kj::Maybe<kj::String> cacheKey;
-
-    kj::Maybe<kj::Rc<WorkerService>> service;  // null if still starting up
-    kj::ForkedPromise<void> startupTask;       // resolves when `service` is non-null
-    size_t retainedSourceSize = 0;
-
-    kj::TaskSet& cleanupTaskSet;
-    bool unlinked = false;
-
-    void onAbortIsolate() {
-      KJ_IF_SOME(key, cacheKey) {
-        owner.removeIsolate(key, *this);
-        cacheKey = kj::none;
+    void requestStarted() {
+      // A stub can outlive the copy it leads to, which will not run JavaScript again.
+      if (worker->memoryLimit->isExceeded()) {
+        kj::throwFatalException(memoryLimitExceeded());
       }
-    }
-
-    void touchCacheEntry() {
-      KJ_IF_SOME(key, cacheKey) {
-        owner.touchIsolate(key, *this);
-      }
-    }
-
-    void updateCacheEntryMemory() {
-      KJ_IF_SOME(key, cacheKey) {
-        KJ_IF_SOME(s, service) {
-          auto isolateMemory = s->getCurrentMemoryUsage();
-          size_t totalMemory;
-          size_t maxMemory = kj::maxValue;
-          if (retainedSourceSize > maxMemory - isolateMemory) {
-            totalMemory = kj::maxValue;
-          } else {
-            totalMemory = isolateMemory + retainedSourceSize;
-          }
-          owner.updateMemoryUsage(key, *this, totalMemory);
-        }
-      }
+      if (!worker->unlinked) owner.touchIsolate(*worker);
     }
 
     void requestFinished() {
-      updateCacheEntryMemory();
+      if (!worker->unlinked) owner.requestFinished(*worker);
     }
 
     kj::Promise<void> start(Server& server,
@@ -5778,7 +6129,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) {
       auto source = co_await fetchSource();
       co_await source.ensureAllResolved();
-      retainedSourceSize = source.estimatedRetainedSize;
+      worker->retainedSourceSize = source.estimatedRetainedSize;
       static const kj::HashMap<kj::String, ActorConfig> EMPTY_ACTOR_CONFIGS;
 
       // Rewrite the capabilities in `env` in order to build the I/O channel table.
@@ -5860,10 +6211,13 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         // ownership issues. For the downstream use, however, we need to be careful
         // to not copy the ownContent if it is an RPC response.
         .maybeOwnedSourceCode = kj::mv(source.ownContent),
-        // The callback is owned by the WorkerService, which is owned by `this`, so a raw
-        // pointer is safe.
-        .abortIsolateCallback = kj::Function<void()>([this]() { onAbortIsolate(); }),
+        // The callback is owned by the WorkerService, which is owned by the LiveWorker, so raw
+        // pointers are safe. `this` may be gone while waitUntil() work goes on.
+        .abortIsolateCallback = kj::Function<void()>([&owner = owner, &worker = *worker]() {
+          if (!worker.unlinked) owner.dropFromCache(worker);
+        }),
         // clang-format on
+        .memoryLimit = worker->memoryLimit.addRef(),
       };
 
       KJ_IF_SOME(limits, source.limits) {
@@ -5873,6 +6227,9 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       DynamicErrorReporter errorReporter;
 
       auto service = co_await server.makeWorkerImpl(isolateName, kj::mv(def), {}, errorReporter);
+      if (worker->memoryLimit->isExceeded()) {
+        kj::throwFatalException(memoryLimitExceeded());
+      }
       errorReporter.throwIfErrors();
 
       service->link(errorReporter);
@@ -5883,8 +6240,13 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         service->setDefaultCpuLimitMs(limits.cpuMs);
       }
 
-      this->service = kj::mv(service);
-      updateCacheEntryMemory();
+      if (worker->memoryLimit->getLimit() != kj::none) {
+        service->setMemoryLimit(worker->memoryLimit.addRef());
+      }
+
+      worker->service = kj::mv(service);
+      // Includes the first measurement.
+      requestFinished();
     }
 
     class SubrequestChannelImpl final: public IoChannelFactory::SubrequestChannel {
@@ -5900,7 +6262,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
       kj::Own<WorkerInterface> startRequest(
           IoChannelFactory::SubrequestMetadata metadata) override {
-        if (isolate->service == kj::none) {
+        if (isolate->worker->service == kj::none) {
           // Capture a refcounted reference rather than a raw `this` pointer so that the
           // SubrequestChannelImpl is kept alive until the startup task resolves, even if the
           // owning Fetcher is garbage-collected while the deferred promise is pending.
@@ -5931,11 +6293,11 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       kj::Maybe<kj::Rc<Service>> entrypointService;
 
       kj::Own<WorkerInterface> startRequestImpl(IoChannelFactory::SubrequestMetadata metadata) {
-        isolate->touchCacheEntry();
+        isolate->requestStarted();
         if (metadata.cpuLimitMs == kj::none) {
           metadata.cpuLimitMs = cpuLimitMs;
         }
-        auto& service = KJ_ASSERT_NONNULL(isolate->service);
+        auto& service = KJ_ASSERT_NONNULL(isolate->worker->service);
         if (entrypointService == kj::none) {
           entrypointService = service->getEntrypoint(entrypointName, kj::mv(props));
         }
@@ -5984,7 +6346,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       kj::Maybe<kj::Promise<void>> whenReady() override {
         if (inner != kj::none) return kj::none;
 
-        KJ_IF_SOME(service, isolate->service) {
+        KJ_IF_SOME(service, isolate->worker->service) {
           inner = service->getActorClass(entrypointName, kj::mv(props));
           return kj::none;
         }
@@ -5994,7 +6356,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         // resolves, even if the owning object is garbage-collected while waiting.
         return isolate->startupTask.addBranch().then([self = kj::addRef(*this)]() mutable {
           if (self->inner == kj::none) {
-            self->inner = KJ_ASSERT_NONNULL(self->isolate->service)
+            self->inner = KJ_ASSERT_NONNULL(self->isolate->worker->service)
                               ->getActorClass(self->entrypointName, kj::mv(self->props));
           }
         });
@@ -6016,7 +6378,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
       kj::Own<WorkerInterface> startRequest(
           IoChannelFactory::SubrequestMetadata metadata, kj::Own<Worker::Actor> actor) override {
-        isolate->touchCacheEntry();
+        isolate->requestStarted();
         return getInner()
             .startRequest(kj::mv(metadata), kj::mv(actor))
             .attach(
@@ -6231,14 +6593,25 @@ kj::Promise<kj::Rc<Server::Service>> Server::makeWorker(kj::StringPtr name,
 
 kj::Own<Worker::Isolate> Server::makeWorkerIsolate(kj::StringPtr name,
     kj::StringPtr inboundListenersKey,
-    const WorkerDef& def,
+    WorkerDef& def,
     capnp::List<config::Extension>::Reader extensions,
     Worker::Isolate::InspectorPolicy inspectorPolicy,
     kj::Maybe<jsg::SnapshotConfig> snapshotConfig) {
   auto jsgobserver = kj::atomicRefcounted<JsgIsolateObserver>();
   auto observer = kj::atomicRefcounted<IsolateObserver>();
+  auto memoryLimit = [&]() {
+    // Each object watches a single isolate, so the throwaway isolate that takes a startup snapshot
+    // gets its own.
+    if (snapshotConfig == kj::none) {
+      KJ_IF_SOME(limit, def.memoryLimit) {
+        return limit.addRef();
+      }
+    }
+    return kj::rc<IsolateMemoryLimit>(kj::str("name = ", name), kj::none);
+  }();
   auto limitEnforcer = kj::refcounted<NullIsolateLimitEnforcer>(
-      def.startupCpuLimitMs.map([](uint32_t ms) { return ms * kj::MILLISECONDS; }));
+      def.startupCpuLimitMs.map([](uint32_t ms) { return ms * kj::MILLISECONDS; }),
+      kj::mv(memoryLimit));
   auto isolateGroup = jsg::newIsolateGroup();
 
   kj::Array<Worker::Api::InboundListener> listeners;
@@ -6737,21 +7110,20 @@ kj::Promise<kj::Rc<Server::WorkerService>> Server::makeWorkerImpl(kj::StringPtr 
     result.workerLoaders = KJ_MAP(il, def.workerLoaderChannels) -> kj::Rc<WorkerLoaderNamespace> {
       KJ_IF_SOME(id, il.id) {
         KJ_IF_SOME(existing, workerLoaderNamespaces.find(id)) {
-          if (existing->getMaxCachedMemoryBytes() != il.maxCachedMemoryBytes) {
+          if (existing->getMemoryLimits() != il.memoryLimits) {
             errorReporter.addError(kj::str("Worker loader bindings sharing id \"", id,
-                "\" must specify the same maxCachedMemoryBytes value."));
+                "\" must specify the same memory limits."));
           }
           return existing.addRef();
         }
 
-        auto loader =
-            kj::rc<WorkerLoaderNamespace>(*this, kj::mv(il.name), il.maxCachedMemoryBytes);
+        auto loader = kj::rc<WorkerLoaderNamespace>(*this, kj::mv(il.name), il.memoryLimits);
         auto result = loader.addRef();
         workerLoaderNamespaces.insert(kj::mv(id), kj::mv(loader));
         return result;
       } else {
         return anonymousWorkerLoaderNamespaces
-            .add(kj::rc<WorkerLoaderNamespace>(*this, kj::mv(il.name), il.maxCachedMemoryBytes))
+            .add(kj::rc<WorkerLoaderNamespace>(*this, kj::mv(il.name), il.memoryLimits))
             .addRef();
       }
     };

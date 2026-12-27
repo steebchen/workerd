@@ -5,6 +5,7 @@
 #pragma once
 
 #include <workerd/io/limit-enforcer.h>
+#include <workerd/server/isolate-memory-limit.h>
 
 #include <kj/memory.h>
 #include <kj/time.h>
@@ -25,7 +26,11 @@ namespace workerd::server {
 // This also backs `limits.cpuMs` for dynamically-loaded workers (Worker Loader), which upstream
 // workerd accepts but does not enforce. All other limits are left unenforced, matching workerd's
 // default.
-kj::Own<LimitEnforcer> newCpuLimitEnforcer(kj::Maybe<kj::Duration> limit);
+//
+// `memoryLimit` is the limit of the isolate the request runs in. Once it is exceeded, every request
+// of that isolate fails with "Worker exceeded memory limit." (outcome `exceededMemory`).
+kj::Own<LimitEnforcer> newCpuLimitEnforcer(
+    kj::Maybe<kj::Duration> limit, kj::Maybe<kj::Rc<IsolateMemoryLimit>> memoryLimit = kj::none);
 
 // Scope for IsolateLimitEnforcer::enterStartupJs() and friends: caps the CPU time the enclosed
 // JavaScript (a worker's top-level module evaluation, or a dynamic import) may spend at `limit`.
