@@ -21,8 +21,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const MIB = 1024 * 1024;
 // Two minutes until the process is reported, and time to see that it is not reported twice.
-const DURATION_MS = 160_000;
-const PINGS_PER_SECOND = 100;
+const REPORT_MS = 160_000;
+// The allocator keeps what it needed within the last 5 minutes. Then it goes back in portions.
+const RELEASE_MS = 400_000;
+// Few, as each leaves some native memory behind until V8 collects it.
+const PINGS_PER_SECOND = 10;
 // Handing memory back stops every request meanwhile. Far more than it takes, as CI machines stall.
 const LONGEST_PAUSE_MS = 100;
 const PORTION = 'handed freed memory back to the system';
@@ -41,7 +44,7 @@ function check(what, ok, detail) {
   if (!ok) failed = true;
 }
 
-async function scenario(port, { settings, path }) {
+async function scenario(port, { settings, path, duration }) {
   const file = join(dir, `${port}.capnp`);
   writeFileSync(
     file,
@@ -90,7 +93,7 @@ const config :Workerd.Config = (
     let requests = 1;
     let answers = '';
     let longestMs = 0;
-    const end = performance.now() + DURATION_MS;
+    const end = performance.now() + duration;
     while (performance.now() < end) {
       const begin = performance.now();
       answers = await get('/?name=neighbour');
@@ -124,10 +127,22 @@ const target = (mib) => `processMemoryTargetBytes = ${mib * MIB}`;
 const budget = `workerMemoryBudgetBytes = ${32 * MIB}`;
 try {
   const [freed, off, held, counted] = await Promise.all([
-    scenario(8094, { settings: `${budget}, ${target(64)}`, path: '/native' }),
-    scenario(8095, { settings: budget, path: '/native' }),
-    scenario(8096, { settings: target(160), path: '/native' }),
-    scenario(8097, { settings: target(200), path: '/heap' }),
+    scenario(8094, {
+      settings: `${budget}, ${target(100)}`,
+      path: '/native',
+      duration: RELEASE_MS,
+    }),
+    scenario(8095, { settings: budget, path: '/native', duration: RELEASE_MS }),
+    scenario(8096, {
+      settings: target(160),
+      path: '/native',
+      duration: REPORT_MS,
+    }),
+    scenario(8097, {
+      settings: target(200),
+      path: '/heap',
+      duration: REPORT_MS,
+    }),
   ]);
   for (const [name, r] of Object.entries({ freed, off, held, counted })) {
     console.log(

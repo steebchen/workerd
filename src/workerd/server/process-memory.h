@@ -22,7 +22,7 @@ struct AllocatorMemory {
 AllocatorMemory getAllocatorMemory();
 
 // Hands up to `bytes` of freed memory back to the operating system. The allocator keeps what it
-// needed within the last minutes. Blocks the calling thread for the system calls.
+// needed within the last 5 minutes. Blocks the calling thread for the system calls.
 void releaseFreeMemory(size_t bytes);
 
 }  // namespace workerd::server
