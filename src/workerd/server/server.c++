@@ -4861,6 +4861,8 @@ class Server::WorkerService final: public Service,
       kj::Maybe<kj::String> name,
       kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) override;
 
+  bool dropIsolate(uint loaderChannel, kj::StringPtr name) override;
+
  public:
   struct MemoryUsage {
     size_t heap;
@@ -5634,6 +5636,17 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       retainWhileStarting(stub);
       return kj::mv(stub).toOwn();
     }
+  }
+
+  // Removes a Worker from the cache because the app asked for it. What still uses this copy goes on;
+  // see retire() for when it is freed.
+  bool dropIsolate(kj::StringPtr name) {
+    if (unlinked) return false;
+    KJ_IF_SOME(entry, isolates.find(name)) {
+      auto worker = entry.stub->getWorker().addRef();
+      return dropFromCache(*worker);
+    }
+    return false;
   }
 
  private:
@@ -6477,6 +6490,14 @@ kj::Own<WorkerStubChannel> Server::WorkerService::loadIsolate(uint loaderChannel
   KJ_REQUIRE(loaderChannel < channels.workerLoaders.size(), "invalid worker loader channel number");
 
   return channels.workerLoaders[loaderChannel]->loadIsolate(kj::mv(name), kj::mv(fetchSource));
+}
+
+bool Server::WorkerService::dropIsolate(uint loaderChannel, kj::StringPtr name) {
+  auto& channels =
+      KJ_REQUIRE_NONNULL(ioChannels.tryGet<LinkedIoChannels>(), "link() has not been called");
+  KJ_REQUIRE(loaderChannel < channels.workerLoaders.size(), "invalid worker loader channel number");
+
+  return channels.workerLoaders[loaderChannel]->dropIsolate(name);
 }
 
 static MainModuleIsPython isPythonMainModule(config::Worker::Reader conf) {

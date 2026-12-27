@@ -1,5 +1,5 @@
 # Builds Ploy's workerd (upstream release + Ploy patches) and runs the Worker Loader tests and a
-# smoke test on every push to `ploy/main` and every pull request into it. Pushing a tag
+# smoke test on every push to `ploy/main` and every pull request. Pushing a tag
 # `v<upstream>-ploy.<n>` on a commit whose `ploy/main` build succeeded publishes that build's
 # binaries as a GitHub release. The tag run does not rebuild: tag refs cannot read the branch's
 # Bazel cache, so a rebuild would be cold.
@@ -15,10 +15,9 @@ on:
       - ploy/main
     tags:
       - 'v*-ploy.*'
-  # Pull requests into ploy/main build and test too; their runs restore ploy/main's Bazel cache.
+  # Pull requests build and test too, also those on top of another one. Their runs restore the Bazel
+  # cache of the branch they go into.
   pull_request:
-    branches:
-      - ploy/main
   workflow_dispatch:
 
 permissions:
@@ -78,6 +77,7 @@ jobs:
             //src/workerd/api/node/tests:als-values-gc-test@ \
             //src/workerd/jsg:async-context-test@ \
             //src/workerd/api/tests:worker-loader-cpu-limit-test@ \
+            //src/workerd/api/tests:worker-loader-drop-test@ \
             //src/workerd/api/tests:worker-loader-eviction-test@ \
             //src/workerd/api/tests:worker-loader-limits-test@ \
             //src/workerd/api/tests:worker-loader-memory-limit-test@ \
@@ -97,6 +97,8 @@ jobs:
         run: ./ploy/smoke-test/run.sh /tmp/workerd
       - name: Smoke test (memory limits)
         run: ./ploy/smoke-test/memory.sh /tmp/workerd
+      - name: Smoke test (dropped Workers)
+        run: ./ploy/smoke-test/drop.sh /tmp/workerd
       - name: Request time compared to the latest release
         if: github.event_name == 'pull_request'
         env:
