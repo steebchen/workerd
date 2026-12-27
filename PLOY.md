@@ -167,6 +167,33 @@ and `ploy/smoke-test/memory.sh`, which checks the log lines and that a stream of
 on. `ploy/smoke-test/memory-bench.mjs` compares the time of first and further requests with the
 latest release.
 
+### Dropping a Worker from the Worker Loader cache
+
+Upstream has no way to remove a named Worker, so one that the app will not use again stays in memory
+for the life of the process, or until a budget evicts it. This build adds `drop()`:
+
+```js
+const wasCached = env.loader.drop(name);
+```
+
+- The Worker is removed from the cache at once, and the next `loader.get()` for that name calls the
+  code callback again and loads a fresh isolate. Returns `false` if no Worker is cached under that
+  name; nothing is loaded in that case.
+- What already uses the dropped copy goes on: requests, streams, WebSockets, stubs and entrypoints
+  that were taken from it. Its memory is freed after the last of them has ended, as for a copy that
+  was evicted. Until then it is counted in `droppedWorkers` and `droppedMemory`, and
+  `workerMemoryLimitBytes` still applies to it.
+- `waitUntil()` work goes on, too, for at most 10 minutes after nothing else uses the copy any more.
+  Work that is still running then is canceled where it is, without an exception that the Worker
+  could catch, the memory is freed, and `canceled background work of a dynamic Worker that nothing
+  uses any more` is logged with the name. Work that must not be lost belongs in a request that
+  something waits for, or must be safe to repeat.
+- A Worker that is dropped while it is loading finishes loading for the requests that wait for it.
+- Stops and drops at the memory limits are remembered by name, so `drop()` does not end a pause.
+- Implementation: `WorkerLoaderNamespace::dropIsolate()` in `src/workerd/server/server.c++`. Tests:
+  `src/workerd/api/tests/worker-loader-drop-test.js` and `ploy/smoke-test/drop.sh`, which checks
+  that the process gives the memory back, and only after open streams have ended.
+
 ### Body sizes and content type in tail events
 
 Upstream tail events say nothing about how many bytes a request moved. This build adds, for HTTP
