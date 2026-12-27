@@ -1,0 +1,18 @@
+using Workerd = import "/workerd/workerd.capnp";
+
+const unitTests :Workerd.Config = (
+  v8Flags = ["--expose-gc", "--stress-incremental-marking"],
+  services = [
+    ( name = "als-values-gc-test",
+      worker = (
+        modules = [
+          (name = "worker", esModule = embed "als-values-gc-test.js")
+        ],
+        compatibilityFlags = ["nodejs_compat", "nodejs_compat_v2", "streams_enable_constructors"],
+        bindings = [
+          (name = "SELF", service = "als-values-gc-test"),
+        ],
+      )
+    ),
+  ],
+);

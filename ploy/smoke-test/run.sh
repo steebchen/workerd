@@ -81,4 +81,13 @@ done
 
 r=$(t "/ping"); check "main worker unaffected" "$(echo $r | cut -d' ' -f1) $(cat /tmp/body)" "200 pong"
 kill $PID
+
+# Requests that use AsyncLocalStorage must not leave anything behind. ploy.11 is the last release
+# that did, and shows what the check would see.
+old=$(mktemp)
+case $(uname -m) in aarch64) arch=linux-arm64 ;; *) arch=linux-64 ;; esac
+curl -fsSL --max-time 120 "https://github.com/steebchen/workerd/releases/download/v1.20261012.1-ploy.11/workerd-$arch.gz" |
+	gunzip >"$old" 2>/dev/null && chmod +x "$old" || { echo "     ploy.11 could not be downloaded, not compared"; old=; }
+sha256sum "$BIN"
+node "$(dirname "$0")/async-context.mjs" "$BIN" $old || fail=1
 exit $fail
