@@ -833,3 +833,9 @@ wd_test(
     args = ["--experimental"],
     data = ["als-gc-test.js"],
 )
+
+wd_test(
+    src = "als-values-gc-test.wd-test",
+    args = ["--experimental"],
+    data = ["als-values-gc-test.js"],
+)

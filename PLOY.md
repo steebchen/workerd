@@ -120,6 +120,26 @@ cloudflare/workerd#7754. The release smoke verifies that both an ordinary stream
 streaming CPU limit produce an incomplete transfer after the initial 200 response, while successful
 responses and body-size accounting remain unchanged. Both release architectures run this smoke.
 
+## Async context frames are traced
+
+`v1.20261012.1-ploy.12` backports upstream's `2167595db` ("Trace AsyncContextFrame storage values
+again", fixes cloudflare/workerd#7851, first released in v1.20261024.1). An `AsyncContextFrame` held
+the values of its `AsyncLocalStorage` stores with strong handles. A `Response` keeps the frame it
+was made in, so a store that reaches such a `Response` formed a loop that was never collected, and
+the worker's memory grew with every request that did so. Frames now trace their values.
+
+- The upstream commit is written for frames with two kinds of storage. This base has one table, so
+  `AsyncContextFrame::jsgVisitForGc()` is a single loop here. Take upstream's version when moving to
+  v1.20261024.1 or later.
+- `patches/v8/0045-Forward-ThinStrings-shortcut-by-the-scavenger.patch` is part of the fix. Traced
+  values are held by weak handles, and V8's scavenger cleared a weak handle to a string that had
+  been internalized, although the string was still in use. Values that were traced before, such as
+  the reason of an `AbortSignal`, could already get lost that way. Upstream carries it as 0046.
+- Tests: `async-context-test.c++`, `als-gc-test.js` (a store that reaches a `Response` is
+  collected), `als-values-gc-test.js` (values stay while a request, stream, timer, promise or
+  captured frame needs them) and `ploy/smoke-test/async-context.mjs`, which `run.sh` starts. It sends
+  requests to a tenant shaped like a Next.js server and fails when its heap grows.
+
 ## Releasing
 
 1. Rebase `ploy/main` onto the upstream release tag (`git rebase v1.YYYYMMDD.N`) and push it. The
