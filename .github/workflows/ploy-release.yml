@@ -76,6 +76,7 @@ jobs:
             //src/workerd/api/tests:worker-loader-cpu-limit-test@ \
             //src/workerd/api/tests:worker-loader-eviction-test@ \
             //src/workerd/api/tests:worker-loader-limits-test@ \
+            //src/workerd/api/tests:worker-loader-memory-limit-test@ \
             //src/workerd/api/tests:worker-loader-test@
       - name: Save Bazel cache
         if: always()
@@ -90,6 +91,8 @@ jobs:
           gzip -9N -c /tmp/workerd > /tmp/workerd-${{ matrix.arch }}.gz
       - name: Smoke test
         run: ./ploy/smoke-test/run.sh /tmp/workerd
+      - name: Smoke test (memory limits)
+        run: ./ploy/smoke-test/memory.sh /tmp/workerd
       - name: Check glibc requirement
         run: |
           # Debian 12 ships glibc 2.36; anything newer would fail to start in Ploy's images.
