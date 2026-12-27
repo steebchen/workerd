@@ -521,6 +521,32 @@ struct Worker {
         # released. Zero (the default) means unlimited.
         #
         # Bindings which specify the same `id` must also specify the same limit.
+
+        workerMemoryBudgetBytes @30 :UInt64;
+        # Optional soft limit on the memory of each single Worker loaded by this loader: its V8 heap
+        # and external memory plus its retained source. A Worker that stays above it after garbage
+        # collection is removed from the cache, however recently it was used. What it is doing
+        # finishes, and the next request for its name loads it again. If that copy is above it again
+        # within 10 minutes, it is kept: the Worker simply needs that much. A warning is logged from
+        # half of this on, or of `workerMemoryLimitBytes` without a budget. Zero (the default) means
+        # unlimited.
+        #
+        # Memory is checked every few seconds, so a Worker that uses more for a short time is kept.
+        #
+        # Bindings which specify the same `id` must also specify the same value.
+
+        workerMemoryLimitBytes @31 :UInt64;
+        # Optional hard limit on the memory of each single Worker loaded by this loader. A Worker
+        # that reaches it is stopped: its JavaScript is terminated, everything it is doing fails with
+        # "Worker exceeded memory limit.", and the next request for its name loads it again. Other
+        # Workers and the process go on. Applies to every copy, including unnamed ones and ones that
+        # were removed from the cache while a request or stream was still using them. A Worker that
+        # is stopped repeatedly is not loaded again for a growing pause of up to a minute.
+        #
+        # Without a limit, a Worker that fills its heap ends the process. Zero (the default) means
+        # unlimited. Must not be lower than `workerMemoryBudgetBytes`.
+        #
+        # Bindings which specify the same `id` must also specify the same value.
       }
 
       workerdDebugPort @28 :Void;

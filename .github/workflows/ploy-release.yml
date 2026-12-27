@@ -72,6 +72,7 @@ jobs:
         run: |
           bazel test --config=ci --config=release_linux --strip=always \
             --build_tests_only=false --test_output=errors \
+            --test_size_filters=small,medium,large,enormous \
             //src/workerd/server:workerd \
             //src/workerd/api/node/tests:als-gc-test@ \
             //src/workerd/api/node/tests:als-values-gc-test@ \
@@ -92,6 +93,7 @@ jobs:
             //src/workerd/api/tests:worker-loader-cpu-limit-test@ \
             //src/workerd/api/tests:worker-loader-eviction-test@ \
             //src/workerd/api/tests:worker-loader-limits-test@ \
+            //src/workerd/api/tests:worker-loader-memory-limit-test@ \
             //src/workerd/api/tests:worker-loader-test@
       - name: Save Bazel cache
         if: always()
@@ -106,6 +108,18 @@ jobs:
           gzip -9N -c /tmp/workerd > /tmp/workerd-${{ matrix.arch }}.gz
       - name: Smoke test
         run: ./ploy/smoke-test/run.sh /tmp/workerd
+      - name: Smoke test (memory limits)
+        run: ./ploy/smoke-test/memory.sh /tmp/workerd
+      - name: Request time compared to the latest release
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --output /tmp/workerd-latest.gz \
+            --pattern 'workerd-${{ matrix.arch }}.gz'
+          gunzip /tmp/workerd-latest.gz
+          chmod +x /tmp/workerd-latest
+          node ploy/smoke-test/memory-bench.mjs /tmp/workerd-latest /tmp/workerd
       - name: Check glibc requirement
         run: |
           # Debian 12 ships glibc 2.36; anything newer would fail to start in Ploy's images.

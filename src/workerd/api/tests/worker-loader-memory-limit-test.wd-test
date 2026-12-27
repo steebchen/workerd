@@ -1,0 +1,28 @@
+using Workerd = import "/workerd/workerd.capnp";
+
+const unitTests :Workerd.Config = (
+  services = [
+    ( name = "worker-loader-memory-limit-test",
+      worker = (
+        modules = [
+          (name = "worker", esModule = embed "worker-loader-memory-limit-test.js")
+        ],
+        compatibilityFlags = ["nodejs_compat", "rpc", "enable_ctx_exports", "experimental", "streams_enable_constructors"],
+        bindings = [
+          # 128 MiB budget, 256 MiB limit.
+          (name = "loader", workerLoader = (
+            workerMemoryBudgetBytes = 134217728,
+            workerMemoryLimitBytes = 268435456,
+          )),
+          (name = "noBudgetLoader", workerLoader = (workerMemoryLimitBytes = 268435456)),
+          # Drops every Worker from the cache as soon as it has been measured.
+          (name = "tinyLoader", workerLoader = (maxCachedMemoryBytes = 1)),
+        ],
+        durableObjectNamespaces = [
+          (className = "RendezvousActor", uniqueKey = "RendezvousActor"),
+        ],
+        durableObjectStorage = (inMemory = void),
+      )
+    ),
+  ],
+);

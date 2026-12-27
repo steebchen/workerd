@@ -363,7 +363,7 @@ class Server final: private kj::TaskSet::ErrorHandler, private ChannelTokenHandl
 
   kj::Own<Worker::Isolate> makeWorkerIsolate(kj::StringPtr name,
       kj::StringPtr inboundListenersKey,
-      const WorkerDef& def,
+      WorkerDef& def,
       capnp::List<config::Extension>::Reader extensions,
       Worker::Isolate::InspectorPolicy inspectorPolicy,
       kj::Maybe<jsg::SnapshotConfig> snapshotConfig);
