@@ -51,7 +51,7 @@ const servers = [
     'baseline',
     baseline,
     8091,
-    config.replace(/^\s*workerMemory\w+ = .*\n/gm, '')
+    config.replace(/workerMemory\w+ = \d+,?/g, '')
   ),
   start('new', current, 8092, config),
 ];
