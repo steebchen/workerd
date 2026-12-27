@@ -73,3 +73,59 @@ export let evictsLeastRecentlyUsedWorker = {
     assert.strictEqual(loadCounts.get('c'), 1);
   },
 };
+
+// A failure to fetch the code says nothing about the Worker, so the next request tries again.
+export let failedFetchIsNotCached = {
+  async test(ctrl, env) {
+    let loads = 0;
+    let available = false;
+    const get = () =>
+      env.loader
+        .get('failedFetch', async () => {
+          ++loads;
+          await scheduler.wait(20);
+          if (!available) throw new Error('code is not available');
+          return workerCode('f');
+        })
+        .getEntrypoint();
+
+    // Requests that wait for the same load share its result.
+    const waiting = [get().touch(null), get().touch(null)];
+    for (const request of waiting) {
+      await assert.rejects(request, { message: 'code is not available' });
+    }
+    assert.strictEqual(loads, 1);
+
+    await assert.rejects(get().touch(null), {
+      message: 'code is not available',
+    });
+    assert.strictEqual(loads, 2);
+
+    available = true;
+    assert.strictEqual((await get().touch(null)).name, 'f');
+    assert.strictEqual((await get().touch(null)).name, 'f');
+    assert.strictEqual(loads, 3);
+  },
+};
+
+// The code was there but does not start. It is not run again for every request.
+export let failedStartupIsCached = {
+  async test(ctrl, env) {
+    let loads = 0;
+    const get = () =>
+      env.loader
+        .get('failedStartup', () => {
+          ++loads;
+          return {
+            compatibilityDate: '2025-01-01',
+            mainModule: 'worker.js',
+            modules: { 'worker.js': 'throw new Error("does not start");' },
+          };
+        })
+        .getEntrypoint();
+    for (let i = 0; i < 3; i++) {
+      await assert.rejects(get().touch(null), /does not start/);
+    }
+    assert.strictEqual(loads, 1);
+  },
+};
