@@ -15,8 +15,8 @@ on:
       - ploy/main
     tags:
       - 'v*-ploy.*'
-  # Pull requests build and test too, also those on top of another one. Their runs restore
-  # ploy/main's Bazel cache.
+  # Pull requests build and test too, also those on top of another one. Their runs restore the Bazel
+  # cache of the branch they go into.
   pull_request:
   workflow_dispatch:
 
