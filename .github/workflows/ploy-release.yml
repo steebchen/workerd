@@ -73,6 +73,9 @@ jobs:
           bazel test --config=ci --config=release_linux --strip=always \
             --build_tests_only=false --test_output=errors \
             //src/workerd/server:workerd \
+            //src/workerd/api/node/tests:als-gc-test@ \
+            //src/workerd/api/node/tests:als-values-gc-test@ \
+            //src/workerd/jsg:async-context-test@ \
             //src/workerd/api/tests:worker-loader-cpu-limit-test@ \
             //src/workerd/api/tests:worker-loader-eviction-test@ \
             //src/workerd/api/tests:worker-loader-limits-test@ \
