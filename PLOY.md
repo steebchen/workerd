@@ -83,13 +83,89 @@ soft memory budget per loader binding:
   `loader.get()` for that name calls the code callback again and loads a fresh isolate.
 - Each eviction is logged at WARNING (visible at the default log level, and as a JSON line under
   `logging.structuredLogging`): `evicted dynamic Worker from loader cache; namespace = <binding>;
-  name = <name>; memoryUsage = <bytes>; totalCachedMemory = <bytes>; maxCachedMemory = <bytes>`.
-  Count these per `name` to spot a Worker that is evicted and reloaded repeatedly.
+  name = <name>; memoryUsage = <bytes>; totalCachedMemory = <bytes>; maxCachedMemory = <bytes>;
+  droppedWorkers = <count>; droppedMemory = <bytes>`. Count these per `name` to spot a Worker that
+  is evicted and reloaded repeatedly. The last two are the copies that were removed from the cache
+  and are still in use: evicting others cannot free that memory.
 - Zero (the default) keeps upstream's unbounded behavior. Bindings that share an `id` must use the
   same budget. Unnamed (`loader.load()`) Workers are not cached and not counted.
 - Implementation: `WorkerLoaderNamespace` in `src/workerd/server/server.c++`. Tests:
   `src/workerd/api/tests/worker-loader-eviction-test.js`, plus the eviction and RSS checks in
   `ploy/smoke-test/run.sh`.
+
+### Memory limit of each dynamic Worker
+
+V8 ends the whole process when one heap is full, so in upstream a single Worker that leaks takes
+down every other Worker of the host. The cache budget above does not help: the growing Worker is
+usually the busiest one, so the quiet ones are evicted first. This build adds two limits for each
+single Worker of a loader binding, off by default:
+
+```capnp
+(name = "loader", workerLoader = (
+  workerMemoryBudgetBytes = 402653184,
+  workerMemoryLimitBytes = 805306368,
+)),
+```
+
+`workerMemoryBudgetBytes` is the soft one. A Worker that stays above it is removed from the cache:
+its running requests finish, and the next request loads a fresh copy. All copies are measured every
+5 seconds. One that is above the budget twice in a row is garbage collected first (at most once a
+minute, and only then), so memory that is used for a short time and given back costs nothing.
+
+That is for memory that adds up over time. A Worker whose next copy is over the budget again within
+10 minutes of loading simply needs that much: this copy is kept, one line is logged, and only the
+limit applies to it. So a name is never replaced more often than every 10 minutes, apart from the
+first time.
+
+`workerMemoryLimitBytes` is the hard one, and applies to every copy, also to those that were removed
+from the cache and live on because of an open stream, WebSocket or `waitUntil()` task. JavaScript is
+terminated, all requests of this copy fail with `Worker exceeded memory limit.` (tail outcome
+`exceededMemory`), and the next request loads a fresh copy. Other Workers do not notice. It triggers
+
+- when the V8 heap is full, through V8's near-heap-limit callback, also within one synchronous
+  function and during startup;
+- when buffers outside the heap exceed twice the limit after a garbage collection;
+- when heap, buffers and source together exceed the limit in the 5-second check.
+
+A name that is stopped again within 10 minutes is paused, for 5 seconds after the second stop and
+up to a minute after further ones. Meanwhile requests fail with `Worker exceeded memory limit
+repeatedly and is paused.` without loading anything.
+
+Log lines, all at WARNING unless noted, start with one of these and go on with
+`; namespace = <binding>; name = <name>` and the sizes in bytes. They contain nothing else about the
+Worker or its requests:
+
+| Message | When |
+| --- | --- |
+| `dynamic Worker memory is high` | From half of the budget on (or of the limit, without a budget), at most once per copy and hour |
+| `dropped dynamic Worker over its memory budget` | Removed from the cache |
+| `kept dynamic Worker that is over its memory budget again soon after loading` | See above; once per name |
+| `stopped dynamic Worker at its memory limit` | `cause` is `heap`, `external` or `total` |
+| `paused dynamic Worker after repeated stops at its memory limit` | With `stops` and `pauseSeconds` |
+| `canceled background work of a dynamic Worker that nothing uses any more` | See below |
+| `Worker reached the heap limit; the process ends if it cannot free memory` (ERROR) | V8 is about to end the process, often logged twice; also for Workers without a limit and for static ones |
+
+Copies stay on a list from loading until nothing uses them. This also changes what happens to
+`waitUntil()` work of a copy that was removed from the cache: upstream cancels it as soon as the
+last request ends, here it may finish, for at most 10 minutes. It does not hold up a shutdown.
+Together these copies have no limit of their own, as anything that frees their memory would cut off
+streams and work of Workers that did nothing wrong. Each of them has the hard limit, and
+`droppedWorkers` and `droppedMemory` in the eviction line say how many there are.
+
+What this cannot catch:
+
+- A single built-in call that V8 cannot interrupt and that needs more than about 2 GiB beyond the
+  limit, such as filling an array of a hundred million elements. V8 then ends the process.
+- Memory that is neither on the V8 heap nor reported to V8 as external.
+- Many Workers that are each below their limit. Plan the memory of the host for the cache budget,
+  plus the limit and its headroom (up to about 2 GiB, in use only while a Worker is being stopped).
+- Static Workers. They have no limit; the ERROR line above names the one that filled its heap.
+
+Implementation: `src/workerd/server/isolate-memory-limit.c++` and `WorkerLoaderNamespace` in
+`src/workerd/server/server.c++`. Tests: `src/workerd/api/tests/worker-loader-memory-limit-test.js`
+and `ploy/smoke-test/memory.sh`, which checks the log lines and that a stream of another Worker goes
+on. `ploy/smoke-test/memory-bench.mjs` compares the time of first and further requests with the
+latest release.
 
 ### Body sizes and content type in tail events
 

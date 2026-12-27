@@ -191,8 +191,8 @@ kj::Exception cpuLimitExceeded() {
 
 class CpuLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
  public:
-  explicit CpuLimitEnforcer(kj::Maybe<kj::Duration> limit)
-      : CpuLimitEnforcer(limit, kj::newPromiseAndFulfiller<void>()) {}
+  CpuLimitEnforcer(kj::Maybe<kj::Duration> limit, kj::Maybe<kj::Rc<IsolateMemoryLimit>> memoryLimit)
+      : CpuLimitEnforcer(limit, kj::mv(memoryLimit), kj::newPromiseAndFulfiller<void>()) {}
 
   kj::Own<void> enterJs(jsg::Lock& lock, IoContext& context) override {
     auto start = threadCpuNow();
@@ -200,6 +200,9 @@ class CpuLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
     KJ_IF_SOME(l, limit) {
       auto remaining = used < l ? l - used : 0 * kj::NANOSECONDS;
       armed = CpuWatchdog::get().arm(lock.v8Isolate, start, start + remaining);
+    }
+    KJ_IF_SOME(m, memoryLimit) {
+      m->enterJs(lock.v8Isolate);
     }
     return kj::heap(kj::defer([this, isolate = lock.v8Isolate, armed, start]() {
       bool fired = false;
@@ -216,6 +219,9 @@ class CpuLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
       }
       KJ_IF_SOME(l, limit) {
         if (fired || used >= l) markExceeded();
+      }
+      KJ_IF_SOME(m, memoryLimit) {
+        m->leaveJs(isolate);
       }
     }));
   }
@@ -241,14 +247,20 @@ class CpuLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
   }
   kj::Maybe<EventOutcome> getLimitsExceeded() override {
     if (exceeded) return EventOutcome::EXCEEDED_CPU;
+    if (memoryLimitWasExceeded()) return EventOutcome::EXCEEDED_MEMORY;
     return kj::none;
   }
   kj::Promise<void> onLimitsExceeded() override {
-    return exceededPromise.addBranch();
+    auto promise = exceededPromise.addBranch();
+    KJ_IF_SOME(m, memoryLimit) {
+      return promise.exclusiveJoin(m->onExceeded());
+    }
+    return promise;
   }
   void setCpuLimitNearlyExceededCallback(kj::Function<void()> cb) override {}
   void requireLimitsNotExceeded() override {
     if (exceeded) kj::throwFatalException(cpuLimitExceeded());
+    if (memoryLimitWasExceeded()) kj::throwFatalException(memoryLimitExceeded());
   }
   void reportMetrics(RequestObserver& requestMetrics) override {
     // IoContext calls this when the current incoming request stops being current, so CPU time is
@@ -270,13 +282,24 @@ class CpuLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
   // CPU time not yet handed to a request observer.
   kj::Duration unreported = 0 * kj::NANOSECONDS;
   bool exceeded = false;
+  kj::Maybe<kj::Rc<IsolateMemoryLimit>> memoryLimit;
   kj::ForkedPromise<void> exceededPromise;
   kj::Own<kj::PromiseFulfiller<void>> exceededFulfiller;
 
-  CpuLimitEnforcer(kj::Maybe<kj::Duration> limit, kj::PromiseFulfillerPair<void> paf)
+  CpuLimitEnforcer(kj::Maybe<kj::Duration> limit,
+      kj::Maybe<kj::Rc<IsolateMemoryLimit>> memoryLimit,
+      kj::PromiseFulfillerPair<void> paf)
       : limit(limit),
+        memoryLimit(kj::mv(memoryLimit)),
         exceededPromise(paf.promise.fork()),
         exceededFulfiller(kj::mv(paf.fulfiller)) {}
+
+  bool memoryLimitWasExceeded() {
+    KJ_IF_SOME(m, memoryLimit) {
+      return m->isExceeded();
+    }
+    return false;
+  }
 
   void markExceeded() {
     if (exceeded) return;
@@ -287,8 +310,9 @@ class CpuLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
 
 }  // namespace
 
-kj::Own<LimitEnforcer> newCpuLimitEnforcer(kj::Maybe<kj::Duration> limit) {
-  return kj::refcounted<CpuLimitEnforcer>(limit);
+kj::Own<LimitEnforcer> newCpuLimitEnforcer(
+    kj::Maybe<kj::Duration> limit, kj::Maybe<kj::Rc<IsolateMemoryLimit>> memoryLimit) {
+  return kj::refcounted<CpuLimitEnforcer>(limit, kj::mv(memoryLimit));
 }
 
 kj::Own<void> enterStartupCpuLimit(jsg::Lock& lock,
