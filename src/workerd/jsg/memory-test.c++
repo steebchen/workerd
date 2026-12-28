@@ -14,7 +14,7 @@
 namespace workerd::jsg::test {
 namespace {
 
-V8System v8System;
+V8System v8System({"--expose-gc"_kj});
 class ContextGlobalObject: public Object, public ContextGlobal {};
 
 struct Foo: public Object {
@@ -187,6 +187,7 @@ KJ_TEST("a single large object is not taken for all") {
 }
 
 KJ_TEST("sampling native memory goes on where it stopped, also if objects go away") {
+  setPredictableModeForTest();
   runSampleTest([&](jsg::Lock& js, const auto& fooHandler, const auto& holderHandler) {
     auto& tracer = HeapTracer::getTracer(js.v8Isolate);
     auto past = kj::systemPreciseMonotonicClock().now();

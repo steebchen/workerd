@@ -379,6 +379,8 @@ kj::Maybe<NativeMemorySample> HeapTracer::sampleNativeMemory(
     auto& wrappable = *walk.next;
     ++walk.next;
     --walk.remaining;
+    // Garbage that V8 has not finalized yet, so its handles must not be touched.
+    if (wrappable.isCondemned()) continue;
     ++walk.result.objects;
 
     bool sample = --walk.untilSample == 0;
