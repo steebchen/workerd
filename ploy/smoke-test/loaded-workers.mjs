@@ -101,7 +101,8 @@ const config :Workerd.Config = (
     };
   } finally {
     open.abort();
-    child.kill();
+    // A normal stop would wait for the copy that is loading.
+    child.kill('SIGKILL');
   }
 }
 
