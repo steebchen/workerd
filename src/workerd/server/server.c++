@@ -37,6 +37,7 @@
 #include <workerd/server/actor-id-impl.h>
 #include <workerd/server/facet-tree-index.h>
 #include <workerd/server/fallback-service.h>
+#include <workerd/server/process-memory.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/exception.h>
 #include <workerd/util/http-util.h>
@@ -5051,6 +5052,7 @@ struct WorkerLoaderMemoryLimits {
   uint64_t maxCachedMemoryBytes = 0;
   uint64_t workerMemoryBudgetBytes = 0;
   uint64_t workerMemoryLimitBytes = 0;
+  uint64_t processMemoryTargetBytes = 0;
 
   bool operator==(const WorkerLoaderMemoryLimits&) const = default;
 };
@@ -5434,6 +5436,7 @@ static kj::Maybe<WorkerdApi::Global> createBinding(kj::StringPtr workerName,
         .maxCachedMemoryBytes = loaderConf.getMaxCachedMemoryBytes(),
         .workerMemoryBudgetBytes = loaderConf.getWorkerMemoryBudgetBytes(),
         .workerMemoryLimitBytes = loaderConf.getWorkerMemoryLimitBytes(),
+        .processMemoryTargetBytes = loaderConf.getProcessMemoryTargetBytes(),
       };
       if (channel.memoryLimits.workerMemoryLimitBytes != 0 &&
           channel.memoryLimits.workerMemoryLimitBytes <
@@ -5654,6 +5657,13 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   static constexpr kj::Duration DROP_RECORD_LIFETIME = 24 * kj::HOURS;
   // Each copy whose memory is high is logged at most this often.
   static constexpr kj::Duration WARNING_INTERVAL = 1 * kj::HOURS;
+  // How much freed memory one check hands back. The event loop stands still meanwhile, so this is
+  // small enough for that not to be noticed.
+  static constexpr size_t RELEASE_PORTION = 32ull << 20;
+  // A process that is above its target for a shorter time is not reported.
+  static constexpr kj::Duration PROCESS_REPORT_DELAY = 2 * kj::MINUTES;
+  // The process is reported if more than this share of its target is not accounted for.
+  static constexpr size_t UNACCOUNTED_SHARE = 4;
 
   class WorkerStubImpl;
 
@@ -5736,6 +5746,11 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   uint64_t nextLiveliness = 0;
   uint64_t totalCachedMemory = 0;
   bool unlinked = false;
+
+  // Since when the process has been above its target, and what handing memory back has cost.
+  kj::Maybe<kj::TimePoint> processHighSince;
+  kj::Maybe<kj::TimePoint> nextProcessReport;
+  kj::Duration longestRelease = 0 * kj::SECONDS;
 
   void retainWhileStarting(kj::Rc<WorkerStubImpl>& stub);
 
@@ -5917,6 +5932,9 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
           KJ_LOG(ERROR, "could not check the memory of a dynamic Worker", exception);
         }
       }
+      KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() { checkProcessMemory(); })) {
+        KJ_LOG(ERROR, "could not check the memory of the process", exception);
+      }
       stops.eraseAll([now = server.timer.now()](kj::String&, StopRecord& record) {
         return now - record.lastStop > REPEATED_STOP_WINDOW;
       });
@@ -5924,6 +5942,64 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         return now - record.lastSeen > DROP_RECORD_LIFETIME;
       });
     }
+  }
+
+  // Memory of the process that no Worker accounts for. Freed memory that the allocator keeps goes
+  // back to the system. The rest is only reported: nothing here says which Worker holds it.
+  void checkProcessMemory() {
+    uint64_t target = memoryLimits.processMemoryTargetBytes;
+    if (target == 0) return;
+    size_t before = KJ_UNWRAP_OR_RETURN(getProcessMemory());
+    if (before <= target) {
+      processHighSince = kj::none;
+      return;
+    }
+
+    size_t releasedBefore = getAllocatorMemory().released;
+    auto& clock = kj::systemPreciseMonotonicClock();
+    auto start = clock.now();
+    releaseFreeMemory(kj::min(before - target, RELEASE_PORTION));
+    auto duration = clock.now() - start;
+    longestRelease = kj::max(longestRelease, duration);
+    auto allocator = getAllocatorMemory();
+    if (allocator.released > releasedBefore) {
+      KJ_LOG(INFO,
+          kj::str("handed freed memory back to the system; namespace = ", namespaceName,
+              "; bytes = ", allocator.released - releasedBefore,
+              "; micros = ", duration / kj::MICROSECONDS));
+    }
+
+    auto now = server.timer.now();
+    if (now - processHighSince.orDefault(now) < PROCESS_REPORT_DELAY) {
+      if (processHighSince == kj::none) processHighSince = now;
+      return;
+    }
+    if (now < nextProcessReport.orDefault(now)) return;
+
+    size_t process = getProcessMemory().orDefault(before);
+    size_t dynamicWorkers = 0;
+    for (auto& entry: liveWorkers) {
+      dynamicWorkers = saturatingAdd(dynamicWorkers, entry.value->memoryUsage);
+    }
+    size_t staticWorkers = 0;
+    for (auto& entry: server.services) {
+      KJ_IF_SOME(service, kj::tryDowncast<WorkerService>(*entry.value)) {
+        auto usage = service.getCurrentMemoryUsage();
+        staticWorkers = saturatingAdd(staticWorkers, saturatingAdd(usage.heap, usage.external));
+      }
+    }
+    auto accounted = saturatingAdd(saturatingAdd(dynamicWorkers, staticWorkers), allocator.free);
+    size_t unaccounted = process > accounted ? process - accounted : 0;
+    if (process <= target || unaccounted <= target / UNACCOUNTED_SHARE) return;
+
+    nextProcessReport = now + WARNING_INTERVAL;
+    KJ_LOG(WARNING,
+        kj::str("process memory is high and not accounted for; namespace = ", namespaceName,
+            "; processMemory = ", process, "; processMemoryTarget = ", target,
+            "; unaccountedMemory = ", unaccounted, "; dynamicWorkerMemory = ", dynamicWorkers,
+            "; staticWorkerMemory = ", staticWorkers, "; freeMemory = ", allocator.free,
+            "; releasedMemory = ", allocator.released,
+            "; longestReleaseMicros = ", longestRelease / kj::MICROSECONDS));
   }
 
   void checkMemory(LiveWorker& worker) {
