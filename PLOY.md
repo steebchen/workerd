@@ -183,7 +183,7 @@ files). While that is above the target:
 
 - Up to 32 MiB of freed memory go back to the system in each check. The allocator keeps what it
   needed within the last 5 minutes, so this does not take away memory that is about to be used
-  again, and the memory of an unloaded Worker follows 5 minutes later.
+  again, and the memory of an unloaded Worker follows up to 5 minutes later.
   The event loop stands still meanwhile, for a few milliseconds. `--verbose` logs each portion with
   its size and the time it took.
 - If the process is still above the target after two minutes, and more than a quarter of the target
