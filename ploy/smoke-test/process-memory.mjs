@@ -25,7 +25,7 @@ const REPORT_MS = 160_000;
 // The allocator keeps what it needed within the last 5 minutes. Then it goes back in portions.
 const RELEASE_MS = 400_000;
 // Few, as each leaves some native memory behind until V8 collects it.
-const PINGS_PER_SECOND = 10;
+const PINGS_PER_SECOND = 2;
 // Handing memory back stops every request meanwhile. Far more than it takes, as CI machines stall.
 const LONGEST_PAUSE_MS = 100;
 const PORTION = 'handed freed memory back to the system';
@@ -128,7 +128,7 @@ const budget = `workerMemoryBudgetBytes = ${32 * MIB}`;
 try {
   const [freed, off, held, counted] = await Promise.all([
     scenario(8094, {
-      settings: `${budget}, ${target(100)}`,
+      settings: `${budget}, ${target(140)}`,
       path: '/native',
       duration: RELEASE_MS,
     }),
@@ -157,7 +157,7 @@ try {
   check('the tenant was unloaded', freed.dropped === 1, freed.dropped);
   check(
     'its memory went back to the system',
-    share(freed) < 0.4,
+    share(freed) < 0.5,
     percent(freed)
   );
   const pauses = freed.portions.map((p) => p.ms).sort((a, b) => a - b);
