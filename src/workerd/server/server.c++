@@ -5686,7 +5686,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   // each check, and all over again after a while.
   static constexpr size_t NATIVE_MEMORY_SAMPLE_SIZE = 1000;
   static constexpr kj::Duration NATIVE_MEMORY_CHECK_TIME = 5 * kj::MILLISECONDS;
-  static constexpr kj::Duration NATIVE_MEMORY_INTERVAL = 10 * kj::MINUTES;
+  static constexpr kj::Duration NATIVE_MEMORY_INTERVAL = 5 * kj::MINUTES;
 
   class WorkerStubImpl;
 
@@ -6063,11 +6063,29 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
     auto& clock = kj::systemPreciseMonotonicClock();
     auto start = clock.now();
-    auto deadline = start + NATIVE_MEMORY_CHECK_TIME;
-    KJ_DEFER(round.longestCheck = kj::max(round.longestCheck, clock.now() - start));
+    bool finished = continueRound(round, unaccounted, start + NATIVE_MEMORY_CHECK_TIME);
+    round.longestCheck = kj::max(round.longestCheck, clock.now() - start);
+    if (!finished) return;
 
+    auto message =
+        kj::str("estimated the native memory of dynamic Workers; namespace = ", namespaceName,
+            "; workers = ", round.workers, "; estimatedNativeMemory = ", round.nativeMemory,
+            "; teeBufferMemory = ", round.teeBuffers, "; unaccountedMemory = ", unaccounted,
+            "; longestCheckMicros = ", round.longestCheck / kj::MICROSECONDS);
+    nativeMemoryRound = kj::none;
+    if (now >= nextNativeMemorySummary.orDefault(now)) {
+      nextNativeMemorySummary = now + WARNING_INTERVAL;
+      KJ_LOG(WARNING, kj::str(message));
+    } else {
+      KJ_LOG(INFO, kj::str(message));
+    }
+  }
+
+  // Returns false if there is more to do in the next check.
+  bool continueRound(NativeMemoryRound& round, size_t unaccounted, kj::TimePoint deadline) {
+    auto& clock = kj::systemPreciseMonotonicClock();
     while (!round.workersLeft.empty()) {
-      if (clock.now() >= deadline) return;
+      if (clock.now() >= deadline) return false;
       auto next = [&]() {
         round.collectedGarbage = false;
         round.workersLeft.removeLast();
@@ -6082,13 +6100,13 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         }
         KJ_IF_SOME(service, worker->service) {
           auto native = KJ_UNWRAP_OR_RETURN(
-              service->estimateNativeMemory(deadline, NATIVE_MEMORY_SAMPLE_SIZE));
+              service->estimateNativeMemory(deadline, NATIVE_MEMORY_SAMPLE_SIZE), false);
           auto teeBuffers = service->getTeeBufferSize();
           // The estimate can be wrong, but no Worker holds more than there is.
           auto total = kj::min(saturatingAdd(native, teeBuffers), unaccounted);
           if (checkNativeMemory(*worker, *service, total, teeBuffers, round.collectedGarbage)) {
             round.collectedGarbage = true;
-            return;
+            return false;
           }
           ++round.workers;
           round.nativeMemory = saturatingAdd(round.nativeMemory, total);
@@ -6098,15 +6116,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       next();
     }
 
-    if (now >= nextNativeMemorySummary.orDefault(now)) {
-      nextNativeMemorySummary = now + WARNING_INTERVAL;
-      auto longest = kj::max(round.longestCheck, clock.now() - start);
-      KJ_LOG(WARNING,
-          kj::str("estimated the native memory of dynamic Workers; namespace = ", namespaceName,
-              "; workers = ", round.workers, "; estimatedNativeMemory = ", round.nativeMemory,
-              "; teeBufferMemory = ", round.teeBuffers, "; unaccountedMemory = ", unaccounted,
-              "; longestCheckMicros = ", longest / kj::MICROSECONDS));
-    }
+    return true;
   }
 
   // Logs if the copy would be dropped if `native` counted towards its budget, by the same rules as
@@ -6129,6 +6139,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       return false;
     }
     if (!collectedGarbage) {
+      worker.nextForcedGc = now + FORCED_GC_INTERVAL;
       service.collectGarbage();
       return true;
     }

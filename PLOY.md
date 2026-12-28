@@ -209,7 +209,7 @@ Implementation: `src/workerd/server/process-memory.c++` and `checkProcessMemory(
 
 `reportNativeMemory = true` adds an estimate, off by default. It runs only while the line above is
 due, so while the process is above its target and much of its memory is in nobody's account. It then
-goes over all copies, for up to 5 milliseconds in each check, and starts again after 10 minutes:
+goes over all copies, for up to 5 milliseconds in each check, and starts again after 5 minutes:
 
 - Of the native objects that JavaScript has a wrapper for, such as `Headers`, `Response` or `URL`,
   about 1000 per copy are picked at random. What they report for heap snapshots is added up and
@@ -223,7 +223,7 @@ neither the budget, nor the limit, nor the size of the cache. Two lines at WARNI
 | Message | When |
 | --- | --- |
 | `would drop dynamic Worker over its memory budget with its native memory` | With `estimatedNativeMemory` added, a copy is above `workerMemoryBudgetBytes`, also after a garbage collection. Not within 10 minutes of loading if the name was dropped before. At most once per copy and hour |
-| `estimated the native memory of dynamic Workers` | After a round, at most once per hour: the sum of all copies next to `unaccountedMemory`, and the longest time a check took, a garbage collection included |
+| `estimated the native memory of dynamic Workers` | After a round, at most once per hour, and with `--verbose` after each: the sum of all copies next to `unaccountedMemory`, and the longest time a check took, a garbage collection included |
 
 An estimate is usually too low, as not every object reports all it holds, and never higher than
 `unaccountedMemory`. It misses objects that JavaScript has no wrapper for and nobody refers to, and

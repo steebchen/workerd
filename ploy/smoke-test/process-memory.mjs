@@ -24,8 +24,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const MIB = 1024 * 1024;
 // Two minutes until the process is reported, and time to see that it is not reported twice.
 const REPORT_MS = 160_000;
-// The estimate begins with that report, and does a little in each check.
-const ESTIMATE_MS = 250_000;
+// The estimate begins with that report, does a little in each check, and starts again after 5
+// minutes. Long enough for two rounds.
+const ESTIMATE_MS = 470_000;
 // The allocator keeps what it needed within the last 5 minutes. Then it goes back in portions.
 const RELEASE_MS = 400_000;
 // Few, as each leaves some native memory behind until V8 collects it.
@@ -266,10 +267,12 @@ try {
       `${estimate} MiB`
     );
     check(
-      `the round is logged once (${name})`,
-      r.summaries.length === 1,
+      `there is a second round (${name})`,
+      r.summaries.length === 2,
       r.summaries.length
     );
+    const warnings = r.summaries.filter((l) => l.includes('warning:')).length;
+    check(`only one is a warning (${name})`, warnings === 1, warnings);
   }
   for (const [name, r] of Object.entries({ held, counted, objects, tee }))
     check(
