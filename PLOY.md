@@ -167,6 +167,36 @@ and `ploy/smoke-test/memory.sh`, which checks the log lines and that a stream of
 on. `ploy/smoke-test/memory-bench.mjs` compares the time of first and further requests with the
 latest release.
 
+### Memory of all loaded Workers
+
+The lines above only name a Worker whose memory is high or that is removed. This build can also log
+regularly how the memory of the process is split up, off by default:
+
+```capnp
+(name = "loader", workerLoader = (workerMemoryReportSeconds = 600)),
+```
+
+One line at WARNING per interval, once the loader has been used: `memory of each loaded dynamic
+Worker; namespace = <binding>; processMegabytes = <MB>; workers = <count>; workerMegabytes = <MB>;
+otherWorkers = <count>; otherMegabytes = <MB>`, followed by `; name = <name>; megabytes = <MB>;
+ageSeconds = <count>` for each copy above 50 MB, the largest first and at most 20.
+
+- `workers` and `workerMegabytes` are all loaded copies, `otherWorkers` and `otherMegabytes` those
+  that the line does not name. A copy that was removed from the cache and is still in use counts,
+  too, and has `droppedForSeconds` at the end.
+- A size is what the 5-second check found last, garbage included: V8 heap, external memory and
+  source. Writing the line enters no isolate, collects no garbage and waits for nothing. Without any
+  of the limits above, this setting turns that check on.
+- `megabytes = busy` is a copy that has no size yet, because it is still loading.
+- `processMegabytes` is the memory of the process that is not backed by files, on Linux. What it has
+  beyond `workerMegabytes` is in no Worker's account: static Workers, native objects that V8 is not
+  told about, and freed memory that the allocator keeps.
+
+Set it on one loader only, as the memory of the process includes all of them.
+
+Implementation: `reportLoadedWorkers()` in `src/workerd/server/server.c++`. Test:
+`ploy/smoke-test/loaded-workers.mjs`.
+
 ### Body sizes and content type in tail events
 
 Upstream tail events say nothing about how many bytes a request moved. This build adds, for HTTP

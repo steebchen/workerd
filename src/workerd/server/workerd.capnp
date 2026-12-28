@@ -547,6 +547,15 @@ struct Worker {
         # unlimited. Must not be lower than `workerMemoryBudgetBytes`.
         #
         # Bindings which specify the same `id` must also specify the same value.
+
+        workerMemoryReportSeconds @32 :UInt32;
+        # How often to log one line with the memory of each loaded Worker above 50 MB, the sum of the
+        # others and the memory of the process, once the loader has been used. This only writes down
+        # sizes that the loader knows already. Zero (the default) means never.
+        #
+        # Set this on one loader only, as the memory of the process includes all of them.
+        #
+        # Bindings which specify the same `id` must also specify the same value.
       }
 
       workerdDebugPort @28 :Void;

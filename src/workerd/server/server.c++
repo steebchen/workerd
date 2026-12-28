@@ -37,6 +37,7 @@
 #include <workerd/server/actor-id-impl.h>
 #include <workerd/server/facet-tree-index.h>
 #include <workerd/server/fallback-service.h>
+#include <workerd/server/process-memory.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/exception.h>
 #include <workerd/util/http-util.h>
@@ -62,6 +63,7 @@
 #include <kj/glob-filter.h>
 #include <kj/map.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <ctime>
 
@@ -5046,11 +5048,12 @@ struct FutureActorClassChannel {
   }
 };
 
-// Memory settings of a Worker Loader binding; see workerd.capnp. Zero means unlimited.
+// Memory settings of a Worker Loader binding; see workerd.capnp. Zero turns each of them off.
 struct WorkerLoaderMemoryLimits {
   uint64_t maxCachedMemoryBytes = 0;
   uint64_t workerMemoryBudgetBytes = 0;
   uint64_t workerMemoryLimitBytes = 0;
+  uint32_t workerMemoryReportSeconds = 0;
 
   bool operator==(const WorkerLoaderMemoryLimits&) const = default;
 };
@@ -5434,6 +5437,7 @@ static kj::Maybe<WorkerdApi::Global> createBinding(kj::StringPtr workerName,
         .maxCachedMemoryBytes = loaderConf.getMaxCachedMemoryBytes(),
         .workerMemoryBudgetBytes = loaderConf.getWorkerMemoryBudgetBytes(),
         .workerMemoryLimitBytes = loaderConf.getWorkerMemoryLimitBytes(),
+        .workerMemoryReportSeconds = loaderConf.getWorkerMemoryReportSeconds(),
       };
       if (channel.memoryLimits.workerMemoryLimitBytes != 0 &&
           channel.memoryLimits.workerMemoryLimitBytes <
@@ -5654,6 +5658,9 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   static constexpr kj::Duration DROP_RECORD_LIFETIME = 24 * kj::HOURS;
   // Each copy whose memory is high is logged at most this often.
   static constexpr kj::Duration WARNING_INTERVAL = 1 * kj::HOURS;
+  // The regular report names copies above this size, and at most this many of them.
+  static constexpr size_t REPORTED_SIZE = 50'000'000;
+  static constexpr size_t MAX_REPORTED_WORKERS = 20;
 
   class WorkerStubImpl;
 
@@ -5683,7 +5690,8 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     // Name in the cache. None for unnamed dynamic isolates.
     const kj::Maybe<kj::String> name;
     kj::Rc<IsolateMemoryLimit> memoryLimit;
-    kj::Maybe<kj::Rc<WorkerService>> service;  // null if still starting up
+    kj::Maybe<kj::Rc<WorkerService>> service;  // null if still starting up, or if that failed
+    bool startupFailed = false;
     size_t retainedSourceSize = 0;
 
     bool cached = false;
@@ -5904,6 +5912,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
   void startMonitoring() {
     if (monitorTask != kj::none || unlinked || memoryLimits == WorkerLoaderMemoryLimits{}) return;
+    nextMemoryReport = server.timer.now() + memoryLimits.workerMemoryReportSeconds * kj::SECONDS;
     monitorTask = monitorMemory().eagerlyEvaluate(
         [](kj::Exception&& exception) { KJ_LOG(ERROR, exception); });
   }
@@ -5923,7 +5932,58 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       budgetDrops.eraseAll([now = server.timer.now()](kj::String&, DropRecord& record) {
         return now - record.lastSeen > DROP_RECORD_LIFETIME;
       });
+      KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() { reportLoadedWorkers(); })) {
+        KJ_LOG(ERROR, "could not report the memory of the loaded dynamic Workers", exception);
+      }
     }
+  }
+
+  // Splits the memory of the process up into the loaded copies. Only writes down what the last check
+  // of each copy found: this enters no isolate, collects no garbage and waits for nothing.
+  void reportLoadedWorkers() {
+    if (memoryLimits.workerMemoryReportSeconds == 0) return;
+    auto now = server.timer.now();
+    if (now < nextMemoryReport) return;
+    nextMemoryReport = now + memoryLimits.workerMemoryReportSeconds * kj::SECONDS;
+
+    size_t workers = 0;
+    size_t workerMemory = 0;
+    kj::Vector<LiveWorker*> reported;
+    for (auto& entry: liveWorkers) {
+      auto& worker = *entry.value;
+      if (worker.startupFailed) continue;
+      ++workers;
+      workerMemory = saturatingAdd(workerMemory, worker.memoryUsage);
+      if (worker.service == kj::none || worker.memoryUsage > REPORTED_SIZE) reported.add(&worker);
+    }
+    std::sort(reported.begin(), reported.end(),
+        [](LiveWorker* a, LiveWorker* b) { return a->memoryUsage > b->memoryUsage; });
+    if (reported.size() > MAX_REPORTED_WORKERS) reported.truncate(MAX_REPORTED_WORKERS);
+
+    size_t otherMemory = workerMemory;
+    auto entries = KJ_MAP(worker, reported) {
+      otherMemory -= kj::min(otherMemory, worker->memoryUsage);
+      kj::StringPtr name = "(unnamed)"_kj;
+      KJ_IF_SOME(n, worker->name) {
+        name = n;
+      }
+      auto size = worker->service == kj::none ? kj::str("busy") : megabytes(worker->memoryUsage);
+      return kj::str("; name = ", name, "; megabytes = ", size, describeAge(*worker));
+    };
+    auto process = kj::str("unknown");
+    KJ_IF_SOME(bytes, getProcessMemory()) {
+      process = megabytes(bytes);
+    }
+    // WARNING so that it shows at the default log level: whoever sets this wants to see it.
+    KJ_LOG(WARNING,
+        kj::str("memory of each loaded dynamic Worker; namespace = ", namespaceName,
+            "; processMegabytes = ", process, "; workers = ", workers, "; workerMegabytes = ",
+            megabytes(workerMemory), "; otherWorkers = ", workers - reported.size(),
+            "; otherMegabytes = ", megabytes(otherMemory), kj::strArray(entries, "")));
+  }
+
+  static kj::String megabytes(size_t bytes) {
+    return kj::str((bytes + 500'000) / 1'000'000);
   }
 
   void checkMemory(LiveWorker& worker) {
@@ -6024,13 +6084,17 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   }
 
   kj::String describe(LiveWorker& worker, size_t memoryUsage) {
+    return kj::str(
+        worker.memoryLimit->getLabel(), "; memoryUsage = ", memoryUsage, describeAge(worker));
+  }
+
+  kj::String describeAge(LiveWorker& worker) {
     auto now = server.timer.now();
     kj::String dropped;
     KJ_IF_SOME(droppedAt, worker.droppedAt) {
       dropped = kj::str("; droppedForSeconds = ", (now - droppedAt) / kj::SECONDS);
     }
-    return kj::str(worker.memoryLimit->getLabel(), "; memoryUsage = ", memoryUsage,
-        "; ageSeconds = ", (now - worker.loadedAt) / kj::SECONDS, dropped);
+    return kj::str("; ageSeconds = ", (now - worker.loadedAt) / kj::SECONDS, dropped);
   }
 
   void stoppedAtMemoryLimit(LiveWorker& worker) {
@@ -6073,6 +6137,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   kj::TaskSet retireTasks;
 
   kj::Maybe<kj::Promise<void>> monitorTask;
+  kj::TimePoint nextMemoryReport = kj::origin<kj::TimePoint>();
 
   void taskFailed(kj::Exception&& exception) override {
     // Startup failures are already handled by the WorkerStubImpl's startupTask (callers get the
@@ -6117,10 +6182,11 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         : owner(owner),
           worker(kj::mv(worker)),
           startupTask(start(server, kj::mv(isolateName), kj::mv(fetchSource))
-                          .catch_([memoryLimit = this->worker->memoryLimit.addRef()](
-                                      kj::Exception&& exception) -> kj::Promise<void> {
+                          .catch_([worker = this->worker.addRef()](
+                                      kj::Exception&& exception) mutable -> kj::Promise<void> {
+                            worker->startupFailed = true;
                             // However running out of memory made startup fail, that is the reason to report.
-                            if (memoryLimit->isExceeded()) return memoryLimitExceeded();
+                            if (worker->memoryLimit->isExceeded()) return memoryLimitExceeded();
                             return kj::mv(exception);
                           })
                           .fork()) {}

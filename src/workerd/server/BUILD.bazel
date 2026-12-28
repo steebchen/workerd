@@ -336,11 +336,13 @@ wd_cc_library(
     srcs = [
         "cpu-limit-enforcer.c++",
         "isolate-memory-limit.c++",
+        "process-memory.c++",
         "server.c++",
     ],
     hdrs = [
         "cpu-limit-enforcer.h",
         "isolate-memory-limit.h",
+        "process-memory.h",
         "server.h",
     ],
     deps = [
