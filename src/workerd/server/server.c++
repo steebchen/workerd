@@ -5678,8 +5678,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   // How much freed memory one check hands back. The event loop stands still meanwhile, so this is
   // small enough for that not to be noticed.
   static constexpr size_t RELEASE_PORTION = 32ull << 20;
-  // The allocator only gives up memory that it has not needed for a minute or more, so give it that
-  // time before the process is reported.
+  // A process that is above its target for a shorter time is not reported.
   static constexpr kj::Duration PROCESS_REPORT_DELAY = 2 * kj::MINUTES;
   // The process is reported if more than this share of its target is not accounted for.
   static constexpr size_t UNACCOUNTED_SHARE = 4;

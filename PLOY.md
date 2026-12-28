@@ -181,8 +181,9 @@ been large stays large. This build adds a target for the process, off by default
 The 5-second check of the loader also looks at the memory of the process (without what is backed by
 files). While that is above the target:
 
-- Up to 32 MiB of freed memory go back to the system in each check. The allocator keeps what it has
-  needed within the last minutes, so this does not take away memory that is about to be used again.
+- Up to 32 MiB of freed memory go back to the system in each check. The allocator keeps what it
+  needed within the last 5 minutes, so this does not take away memory that is about to be used
+  again, and the memory of an unloaded Worker follows up to 5 minutes later.
   The event loop stands still meanwhile, for a few milliseconds. `--verbose` logs each portion with
   its size and the time it took.
 - If the process is still above the target after two minutes, and more than a quarter of the target
@@ -194,7 +195,9 @@ files). While that is above the target:
 
 No Worker is unloaded or stopped because of it: the memory of a process cannot be split up exactly,
 so it proves nothing about a single Worker. `unaccountedMemory` is what is left of `processMemory`
-after the Workers and `freeMemory`, which is freed memory that the allocator still keeps.
+after the Workers and `freeMemory`, which is freed memory that the allocator still keeps. It also
+contains the native part of garbage that V8 has not collected yet, which Workers with many requests
+always have some of.
 `releasedMemory` and `longestReleaseMicros` are since the start of the process.
 
 Set it on one loader only. It needs Linux, and tcmalloc to hand memory back.
