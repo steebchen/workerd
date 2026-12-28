@@ -559,6 +559,15 @@ struct Worker {
         # Set this on one loader only, as it is about the process. Only has an effect on Linux.
         #
         # Bindings which specify the same `id` must also specify the same value.
+
+        reportNativeMemory @33 :Bool = false;
+        # Whether to estimate the native memory of each Worker loaded by this loader while the process
+        # is above `processMemoryTargetBytes` and much of its memory is in no Worker's account. A
+        # warning is logged for each Worker that would be above `workerMemoryBudgetBytes` with that
+        # memory added. This is for comparing the estimate with reality: no Worker is unloaded or
+        # stopped because of it, and it counts towards no limit. Has no effect without those two.
+        #
+        # Bindings which specify the same `id` must also specify the same value.
       }
 
       workerdDebugPort @28 :Void;

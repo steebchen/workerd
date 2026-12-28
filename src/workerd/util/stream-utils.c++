@@ -285,4 +285,174 @@ kj::Rc<NeuterableIoStream> newNeuterableIoStream(kj::AsyncIoStream& inner) {
   return kj::rc<NeuterableIoStreamImpl>(inner);
 }
 
+namespace {
+
+// What the branches of one tee have in common.
+struct CountedTeeState final: public kj::Refcounted {
+  explicit CountedTeeState(kj::Arc<const TeeBufferCount> count): count(kj::mv(count)) {}
+
+  void produced(size_t amount) {
+    total += amount;
+    count->add(static_cast<uint64_t>(amount) * branches);
+  }
+
+  kj::Arc<const TeeBufferCount> count;
+  // Bytes read from the input so far. Every branch gets all of them.
+  uint64_t total = 0;
+  size_t branches = 0;
+};
+
+class CountedTeeInput final: public kj::AsyncInputStream {
+ public:
+  CountedTeeInput(kj::Own<kj::AsyncInputStream> inner, kj::Rc<CountedTeeState> state)
+      : inner(kj::mv(inner)),
+        state(kj::mv(state)) {}
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return inner->tryRead(buffer, minBytes, maxBytes)
+        .then([state = state.addRef()](size_t amount) mutable {
+      state->produced(amount);
+      return amount;
+    });
+  }
+
+  kj::Maybe<size_t> tryReadSync(kj::ArrayPtr<kj::byte> buffer, size_t minBytes) override {
+    auto result = inner->tryReadSync(buffer, minBytes);
+    KJ_IF_SOME(amount, result) state->produced(amount);
+    return result;
+  }
+
+  kj::Maybe<uint64_t> tryGetLength() override {
+    return inner->tryGetLength();
+  }
+
+ private:
+  kj::Own<kj::AsyncInputStream> inner;
+  kj::Rc<CountedTeeState> state;
+};
+
+class CountedTeeBranch final: public kj::AsyncInputStream {
+ public:
+  // `position` is where in the stream the branch starts. It is given a copy of everything that the
+  // tee has read beyond that.
+  CountedTeeBranch(
+      kj::Own<kj::AsyncInputStream> inner, kj::Rc<CountedTeeState> state, uint64_t position)
+      : inner(kj::mv(inner)),
+        reader(kj::rc<Reader>(kj::mv(state), position)) {}
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return inner->tryRead(buffer, minBytes, maxBytes)
+        .then([reader = reader.addRef()](size_t amount) mutable {
+      reader->consumed(amount);
+      return amount;
+    });
+  }
+
+  kj::Maybe<size_t> tryReadSync(kj::ArrayPtr<kj::byte> buffer, size_t minBytes) override {
+    auto result = inner->tryReadSync(buffer, minBytes);
+    KJ_IF_SOME(amount, result) reader->consumed(amount);
+    return result;
+  }
+
+  kj::Maybe<uint64_t> tryGetLength() override {
+    return inner->tryGetLength();
+  }
+
+  kj::Promise<uint64_t> pumpTo(kj::AsyncOutputStream& output, uint64_t amount) override {
+    auto counted = kj::heap<Output>(output, reader.addRef());
+    auto promise = inner->pumpTo(*counted, amount);
+    return promise.attach(kj::mv(counted));
+  }
+
+  kj::Maybe<kj::Own<kj::AsyncInputStream>> tryTee(uint64_t limit) override {
+    KJ_IF_SOME(branch, inner->tryTee(limit)) {
+      return kj::heap<CountedTeeBranch>(kj::mv(branch), reader->state.addRef(), reader->position);
+    }
+    return kj::none;
+  }
+
+ private:
+  struct Reader final: public kj::Refcounted {
+    Reader(kj::Rc<CountedTeeState> stateParam, uint64_t position)
+        : state(kj::mv(stateParam)),
+          position(position) {
+      ++state->branches;
+      state->count->add(state->total - position);
+    }
+    ~Reader() noexcept(false) {
+      --state->branches;
+      state->count->subtract(state->total - position);
+    }
+
+    void consumed(uint64_t amount) {
+      position += amount;
+      state->count->subtract(amount);
+    }
+
+    kj::Rc<CountedTeeState> state;
+    uint64_t position;
+  };
+
+  // The buffered bytes that a pump writes have left the buffer.
+  class Output final: public kj::AsyncOutputStream {
+   public:
+    Output(kj::AsyncOutputStream& inner, kj::Rc<Reader> reader)
+        : inner(inner),
+          reader(kj::mv(reader)) {}
+
+    kj::Promise<void> write(kj::ArrayPtr<const kj::byte> buffer) override {
+      reader->consumed(buffer.size());
+      return inner.write(buffer);
+    }
+
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+      for (auto& piece: pieces) reader->consumed(piece.size());
+      return inner.write(pieces);
+    }
+
+    bool tryWriteSync(kj::ArrayPtr<const kj::byte> buffer) override {
+      if (!inner.tryWriteSync(buffer)) return false;
+      reader->consumed(buffer.size());
+      return true;
+    }
+
+    bool tryWriteSync(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+      if (!inner.tryWriteSync(pieces)) return false;
+      for (auto& piece: pieces) reader->consumed(piece.size());
+      return true;
+    }
+
+    kj::Promise<void> whenWriteDisconnected() override {
+      return inner.whenWriteDisconnected();
+    }
+
+    void abortWrite(kj::Exception&& exception) override {
+      inner.abortWrite(kj::mv(exception));
+    }
+
+   private:
+    kj::AsyncOutputStream& inner;
+    kj::Rc<Reader> reader;
+  };
+
+  kj::Own<kj::AsyncInputStream> inner;
+  kj::Rc<Reader> reader;
+};
+
+}  // namespace
+
+kj::Tee newCountedTee(
+    kj::Own<kj::AsyncInputStream> input, uint64_t limit, kj::Arc<const TeeBufferCount> count) {
+  KJ_IF_SOME(other, input->tryTee(limit)) {
+    return {{kj::mv(input), kj::mv(other)}};
+  }
+
+  auto state = kj::rc<CountedTeeState>(kj::mv(count));
+  auto tee = kj::newTee(kj::heap<CountedTeeInput>(kj::mv(input), state.addRef()), limit);
+  for (auto& branch: tee.branches) {
+    branch = kj::heap<CountedTeeBranch>(kj::mv(branch), state.addRef(), 0);
+  }
+  return tee;
+}
+
 }  // namespace workerd

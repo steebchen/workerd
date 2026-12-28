@@ -23,6 +23,7 @@
 #include <workerd/jsg/jsg.h>
 #include <workerd/jsg/modules-new.h>
 #include <workerd/jsg/modules.h>
+#include <workerd/util/stream-utils.h>
 #include <workerd/util/strong-bool.h>
 #include <workerd/util/weak-refs.h>
 
@@ -472,6 +473,12 @@ class Worker::Isolate: public kj::AtomicRefcounted {
     return featureFlagsForFl;
   }
 
+  // Counts what the native streams of this isolate buffer in tees. V8 does not know about that
+  // memory. Does not require a lock.
+  const kj::Arc<const TeeBufferCount>& getTeeBufferCount() const {
+    return teeBufferCount;
+  }
+
   // Called after each completed request. Does not require a lock.
   void completedRequest() const;
 
@@ -578,6 +585,8 @@ class Worker::Isolate: public kj::AtomicRefcounted {
   class LimitedBodyWrapper;
 
   size_t nextRequestId = 0;
+  kj::Arc<const TeeBufferCount> teeBufferCount = kj::arc<TeeBufferCount>();
+
   kj::Arc<jsg::AsyncContextFrame::StorageKey> traceAsyncContextKey;
   kj::Arc<jsg::AsyncContextFrame::StorageKey> userTraceAsyncContextKey;
 

@@ -205,6 +205,35 @@ Set it on one loader only. It needs Linux, and tcmalloc to hand memory back.
 Implementation: `src/workerd/server/process-memory.c++` and `checkProcessMemory()` in
 `src/workerd/server/server.c++`. Test: `ploy/smoke-test/process-memory.mjs`.
 
+#### Which Worker holds it
+
+`reportNativeMemory = true` adds an estimate, off by default. It runs only while the line above is
+due, so while the process is above its target and much of its memory is in nobody's account. It then
+goes over all copies, for up to 5 milliseconds in each check, and starts again after 5 minutes:
+
+- Of the native objects that JavaScript has a wrapper for, such as `Headers`, `Response` or `URL`,
+  about 1000 per copy are picked at random. What they report for heap snapshots is added up and
+  scaled. The largest one counts once.
+- Bytes that `tee()` or `clone()` keep because one branch has not been read are counted exactly, by
+  the streams themselves, whether this is on or not.
+
+The estimate decides nothing yet. It is there to be compared with reality, and counts towards
+neither the budget, nor the limit, nor the size of the cache. Two lines at WARNING:
+
+| Message | When |
+| --- | --- |
+| `would drop dynamic Worker over its memory budget with its native memory` | With `estimatedNativeMemory` added, a copy is above `workerMemoryBudgetBytes`, also after a garbage collection. Not within 10 minutes of loading if the name was dropped before. At most once per copy and hour |
+| `estimated the native memory of dynamic Workers` | After a round, at most once per hour, and with `--verbose` after each: the sum of all copies next to `unaccountedMemory`, and the longest time a check took, a garbage collection included |
+
+An estimate is usually too low, as not every object reports all it holds, and never higher than
+`unaccountedMemory`. It misses objects that JavaScript has no wrapper for and nobody refers to, and
+what waits to be sent on a WebSocket.
+
+Implementation: `HeapTracer::sampleNativeMemory()` in `src/workerd/jsg/wrappable.c++`,
+`MemoryTracker::measureSingleObject()` in `src/workerd/jsg/memory.c++`, `newCountedTee()` in
+`src/workerd/util/stream-utils.c++`. Tests: `memory-test.c++` and `stream-utils-test.c++` beside
+them, and `ploy/smoke-test/process-memory.mjs`.
+
 ### Body sizes and content type in tail events
 
 Upstream tail events say nothing about how many bytes a request moved. This build adds, for HTTP

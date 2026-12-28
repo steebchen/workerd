@@ -2,7 +2,9 @@
 
 #include <v8-array-buffer.h>
 
+#include <kj/function.h>
 #include <kj/one-of.h>
+#include <kj/vector.h>
 
 namespace workerd::jsg {
 
@@ -186,6 +188,53 @@ void MemoryTracker::addEdge(MemoryRetainerNode* node, kj::StringPtr edgeName) {
   }
 }
 
+// Keeps the nodes only for their sizes. Nothing is told to V8.
+class MemoryTracker::SizeGraph final: public v8::EmbedderGraph {
+ public:
+  ~SizeGraph() noexcept(true) {}
+
+  Node* V8Node(const v8::Local<v8::Value>& value) override {
+    return &javascript;
+  }
+  Node* V8Node(const v8::Local<v8::Data>& value) override {
+    return &javascript;
+  }
+  Node* AddNode(std::unique_ptr<Node> node) override {
+    return nodes.add(kj::mv(node)).get();
+  }
+  void AddEdge(Node* from, Node* to, const char* name) override {}
+
+  size_t getSize() {
+    size_t result = 0;
+    for (auto& node: nodes) result += node->SizeInBytes();
+    return result;
+  }
+
+ private:
+  class JavaScriptNode final: public Node {
+   public:
+    const char* Name() override {
+      return "JavaScript";
+    }
+    size_t SizeInBytes() override {
+      return 0;
+    }
+  };
+
+  JavaScriptNode javascript;
+  kj::Vector<std::unique_ptr<Node>> nodes;
+};
+
+size_t MemoryTracker::runMeasurement(
+    v8::Isolate* isolate, kj::FunctionParam<void(MemoryTracker&)> visit) {
+  v8::HandleScope scope(isolate);
+  SizeGraph graph;
+  MemoryTracker tracker(isolate, &graph);
+  tracker.remainingNodes_ = MAX_NODES_OF_SINGLE_OBJECT;
+  visit(tracker);
+  return graph.getSize();
+}
+
 // ======================================================================================
 
 HeapSnapshotActivity::HeapSnapshotActivity(Callback callback): callback(kj::mv(callback)) {}
@@ -214,6 +263,7 @@ v8::OutputStream::WriteResult HeapSnapshotWriter::WriteAsciiChunk(char* data, in
 
 void MemoryTracker::trackField(
     kj::StringPtr edgeName, const v8::BackingStore* value, kj::Maybe<kj::StringPtr> nodeName) {
+  if (remainingNodes_ != kj::none) return;
   trackFieldWithSize(edgeName, value->ByteLength(), "BackingStore"_kjc);
 }
 
