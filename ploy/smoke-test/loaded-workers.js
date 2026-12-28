@@ -4,7 +4,10 @@ export default {
   async fetch(request) {
     const url = new URL(request.url);
     const mib = Number(url.searchParams.get("mib"));
-    for (let i = 0; i < mib; i++) retained.push(new Array(131072).fill(1.5));
+    // Given up only once all of it is there, so that it takes a full collection to free it.
+    const garbage = [];
+    const target = url.pathname === "/garbage" ? garbage : retained;
+    for (let i = 0; i < mib; i++) target.push(new Array(131072).fill(1.5));
     if (url.pathname === "/stream") {
       return new Response(new ReadableStream({
         async pull(controller) {

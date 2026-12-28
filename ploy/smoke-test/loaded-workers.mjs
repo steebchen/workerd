@@ -1,6 +1,7 @@
 // Checks workerMemoryReportSeconds from the outside, with three processes side by side:
 //
-// - few: large, small, dropped, loading and failed copies. Each line has the right ones.
+// - few: large, small, dropped, loading and failed copies, and one with garbage. Each line has the
+//   right ones.
 // - many: more large copies than one line names.
 // - off: the same without the setting. Nothing is logged.
 //
@@ -114,6 +115,12 @@ async function loadFew(get) {
   // Over the budget, and in use for as long as somebody reads the stream.
   const { body } = await get('/stream?name=streaming&mib=200');
   body.pipeTo(new WritableStream()).catch(() => {});
+  // Over the budget because of garbage, so it is collected and stays. Then some more garbage, which
+  // is still there in the second line.
+  await (await get('/?name=garbage&mib=80')).text();
+  await (await get('/garbage?name=garbage&mib=150')).text();
+  await sleep(17_000);
+  await (await get('/garbage?name=garbage&mib=25')).text();
 }
 async function loadMany(get) {
   for (let i = 0; i < 23; i++)
@@ -137,7 +144,7 @@ try {
   const names = lines.map((l) => l.copies.map((c) => c.name).join());
   check(
     'it names the large copies, the largest first, and the one that is loading',
-    names.every((n) => n === 'streaming,large,medium,loading'),
+    names.every((n) => n === 'streaming,large,garbage,medium,loading'),
     names.join(' | ')
   );
   const last = lines.at(-1) ?? { copies: [] };
@@ -158,9 +165,31 @@ try {
     check(`and age (${name})`, age >= 25 && age <= 40, age);
   }
   check(
-    'a copy without a size is busy',
-    of('loading').megabytes === 'busy',
+    'a copy without a size is loading',
+    of('loading').megabytes === 'loading' && !of('loading').liveMegabytes,
     of('loading').megabytes
+  );
+  for (const [name, mib] of [
+    ['garbage', 80],
+    ['streaming', 200],
+  ]) {
+    const live = Number(of(name).liveMegabytes);
+    const held = (mib * MIB) / MB;
+    check(
+      `with the size without garbage (${name})`,
+      live >= held && live < held + 12,
+      live
+    );
+  }
+  check(
+    'garbage is only in the other size',
+    Number(of('garbage').megabytes) >= Number(of('garbage').liveMegabytes) + 20,
+    `${of('garbage').megabytes}, live ${of('garbage').liveMegabytes}`
+  );
+  check(
+    'nobody knows the size without garbage before the first full collection',
+    of('medium').megabytes && !of('medium').liveMegabytes,
+    of('medium').liveMegabytes ?? 'left out'
   );
   check(
     'a dropped copy that is still in use says so',
@@ -170,7 +199,7 @@ try {
   );
   check(
     'the others are summed up, without the one that failed',
-    last.workers === '5' &&
+    last.workers === '6' &&
       last.otherWorkers === '1' &&
       Number(last.otherMegabytes) >= 5 &&
       Number(last.otherMegabytes) < 30,

@@ -179,15 +179,27 @@ regularly how the memory of the process is split up, off by default:
 One line at WARNING per interval, once the loader has been used: `memory of each loaded dynamic
 Worker; namespace = <binding>; processMegabytes = <MB>; workers = <count>; workerMegabytes = <MB>;
 otherWorkers = <count>; otherMegabytes = <MB>`, followed by `; name = <name>; megabytes = <MB>;
-ageSeconds = <count>` for each copy above 50 MB, the largest first and at most 20.
+liveMegabytes = <MB>; ageSeconds = <count>` for each copy above 50 MB, the largest first and at most
+20.
+
+1 MB is 1,000,000 bytes in this line. `workerMemoryBudgetBytes` and the other limits are often set in
+MiB: 512 MiB are 537 MB here.
 
 - `workers` and `workerMegabytes` are all loaded copies, `otherWorkers` and `otherMegabytes` those
   that the line does not name. A copy that was removed from the cache and is still in use counts,
   too, and has `droppedForSeconds` at the end.
-- A size is what the 5-second check found last, garbage included: V8 heap, external memory and
-  source. Writing the line enters no isolate, collects no garbage and waits for nothing. Without any
-  of the limits above, this setting turns that check on.
-- `megabytes = busy` is a copy that has no size yet, because it is still loading.
+- `megabytes` is what the copy was charged when it was measured last: V8 heap, external memory and
+  source, garbage included. `megabytes = loading` is a copy that has no size yet, because it is still
+  loading. It does not mean that the copy is busy with a request.
+- `liveMegabytes` is the size that is compared with the budget and the limit. It takes the heap as it
+  was after V8's last full garbage collection, if that is less than now. So a copy can have many
+  `megabytes` and rightly stay. What it has added since that collection is not in it, garbage or not.
+- Without `liveMegabytes`, V8 has not done a full garbage collection in this copy yet, which is
+  common below a few hundred MB. Nobody knows then how much of `megabytes` is garbage, and
+  `megabytes` is compared with the budget and the limit. A copy that stays above one of them is
+  collected before anything happens to it, and has the number from then on.
+- Writing the line measures nothing: it enters no isolate, collects no garbage and waits for nothing.
+  Without any of the limits above, this setting turns the 5-second check on.
 - `processMegabytes` is the memory of the process that is not backed by files, on Linux. What it has
   beyond `workerMegabytes` is in no Worker's account: static Workers, native objects that V8 is not
   told about, and freed memory that the allocator keeps.

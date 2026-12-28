@@ -5700,6 +5700,9 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
     // As of the last measurement.
     size_t memoryUsage = 0;
+    // The same without garbage, as the budget and the limit see it. None before V8's first full
+    // garbage collection, as nobody knows until then how much of the heap is garbage.
+    kj::Maybe<size_t> liveMemoryUsage;
     kj::TimePoint nextWarning;
     // Replacing this copy would not help, so only the limit applies to it.
     bool keptOverBudget = false;
@@ -5806,6 +5809,9 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     auto usage = service.getCurrentMemoryUsage();
     worker.memoryUsage =
         saturatingAdd(saturatingAdd(usage.heap, usage.external), worker.retainedSourceSize);
+    if (worker.memoryLimit->getFullGcCount() > 0) {
+      worker.liveMemoryUsage = liveMemory(worker, usage);
+    }
     KJ_IF_SOME(entry, findCached(worker)) {
       KJ_ASSERT(totalCachedMemory >= entry.memoryUsage);
       totalCachedMemory -= entry.memoryUsage;
@@ -5967,8 +5973,12 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       KJ_IF_SOME(n, worker->name) {
         name = n;
       }
-      auto size = worker->service == kj::none ? kj::str("busy") : megabytes(worker->memoryUsage);
-      return kj::str("; name = ", name, "; megabytes = ", size, describeAge(*worker));
+      auto size = worker->service == kj::none ? kj::str("loading") : megabytes(worker->memoryUsage);
+      kj::String live;
+      KJ_IF_SOME(bytes, worker->liveMemoryUsage) {
+        live = kj::str("; liveMegabytes = ", megabytes(bytes));
+      }
+      return kj::str("; name = ", name, "; megabytes = ", size, live, describeAge(*worker));
     };
     auto process = kj::str("unknown");
     KJ_IF_SOME(bytes, getProcessMemory()) {
