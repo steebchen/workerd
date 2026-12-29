@@ -12,7 +12,7 @@ permissions:
   actions: read
 
 env:
-  BUILD_RUN: '52467981976'
+  BUILD_RUN: '52475928982'
   RELEASE: v1.20261012.1-ploy.13
   PLOY_COMMIT: 86ef232f9a78abf6345334e12580679feac5575c
 
@@ -108,3 +108,4 @@ jobs:
           HANDLER_DIR: ${{ github.workspace }}/ploy-repo/apps/handler
           APP_DIR: ${{ github.workspace }}/ploy/proof/app
           PLATEAU: '1'
+          ROUNDS: '40'
