@@ -2413,9 +2413,11 @@ jsg::JsRef<jsg::JsUint8Array> getViewRef(jsg::Lock& js, kj::Maybe<jsg::JsUint8Ar
 
 ReadableStreamBYOBRequest::Impl::Impl(jsg::Lock& js,
     kj::Own<ByteQueue::ByobRequest> readRequest,
-    kj::Rc<WeakRef<ReadableByteStreamController>> controller)
+    kj::Rc<WeakRef<ReadableByteStreamController>> controller,
+    kj::Maybe<jsg::JsRef<jsg::JsValue>> controllerHandle)
     : readRequest(kj::mv(readRequest)),
       controller(kj::mv(controller)),
+      controllerHandle(kj::mv(controllerHandle)),
       view(getViewRef(js, this->readRequest->getView(js))),
       originalBufferByteLength(this->readRequest->getOriginalBufferByteLength(js)),
       originalByteOffsetPlusBytesFilled(this->readRequest->getOriginalByteOffsetPlusBytesFilled()) {
@@ -2428,14 +2430,15 @@ void ReadableStreamBYOBRequest::Impl::updateView(jsg::Lock& js) {
 
 void ReadableStreamBYOBRequest::visitForGc(jsg::GcVisitor& visitor) {
   KJ_IF_SOME(impl, maybeImpl) {
-    visitor.visit(impl.view);
+    visitor.visit(impl.view, impl.controllerHandle);
   }
 }
 
 ReadableStreamBYOBRequest::ReadableStreamBYOBRequest(jsg::Lock& js,
     kj::Own<ByteQueue::ByobRequest> readRequest,
-    kj::Rc<WeakRef<ReadableByteStreamController>> controller)
-    : maybeImpl(Impl(js, kj::mv(readRequest), kj::mv(controller))) {}
+    kj::Rc<WeakRef<ReadableByteStreamController>> controller,
+    kj::Maybe<jsg::JsRef<jsg::JsValue>> controllerHandle)
+    : maybeImpl(Impl(js, kj::mv(readRequest), kj::mv(controller), kj::mv(controllerHandle))) {}
 
 kj::Maybe<int> ReadableStreamBYOBRequest::getAtLeast() {
   KJ_IF_SOME(impl, maybeImpl) {
@@ -2678,8 +2681,10 @@ kj::Maybe<jsg::Ref<ReadableStreamBYOBRequest>> ReadableByteStreamController::get
   if (maybeByobRequest == kj::none) {
     KJ_IF_SOME(queue, impl.state.tryGetUnsafe<ByteQueue>()) {
       KJ_IF_SOME(pendingByob, queue.nextPendingByobReadRequest()) {
-        maybeByobRequest =
-            js.alloc<ReadableStreamBYOBRequest>(js, kj::mv(pendingByob), weakSelf.addRef());
+        auto handle = JSG_THIS.tryGetHandle(js).map(
+            [&](v8::Local<v8::Object> local) { return jsg::JsValue(local).addRef(js); });
+        maybeByobRequest = js.alloc<ReadableStreamBYOBRequest>(
+            js, kj::mv(pendingByob), weakSelf.addRef(), kj::mv(handle));
       }
     } else {
       return kj::none;
@@ -4878,6 +4883,7 @@ void ReadableImpl<Self>::jsgGetMemoryInfo(jsg::MemoryTracker& tracker) const {
 void ReadableStreamBYOBRequest::visitForMemoryInfo(jsg::MemoryTracker& tracker) const {
   KJ_IF_SOME(impl, maybeImpl) {
     tracker.trackField("readRequest", impl.readRequest);
+    tracker.trackField("controllerHandle", impl.controllerHandle);
     tracker.trackField("view", impl.view);
   }
 }

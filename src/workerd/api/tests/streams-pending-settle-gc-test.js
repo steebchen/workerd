@@ -204,6 +204,134 @@ export const byobReadAnsweredLate = {
   },
 };
 
+// Reads into `size` bytes from a source that keeps nothing but the request, which it passes on.
+function readByRequestAlone(onRequest, { size = 8, min } = {}) {
+  return new ReadableStream({
+    type: 'bytes',
+    pull(controller) {
+      onRequest(controller.byobRequest);
+    },
+  })
+    .getReader({ mode: 'byob' })
+    .read(new Uint8Array(size), { min });
+}
+
+// The request holds its controller, and so the read that it answers.
+export const byobReadAnsweredByRequestAlone = {
+  async test() {
+    const answers = {
+      respond(request) {
+        request.view[0] = 7;
+        request.respond(1);
+      },
+      respondWithNewView(request) {
+        const { buffer, byteOffset } = request.view;
+        const view = new Uint8Array(buffer, byteOffset, 1);
+        view[0] = 7;
+        request.respondWithNewView(view);
+      },
+    };
+    for (const [name, answer] of Object.entries(answers)) {
+      let request;
+      let result;
+      readByRequestAlone((r) => (request ??= r)).then((r) => (result = r));
+      await collectGarbage();
+      answer(request);
+      await collectGarbage();
+      ok(result, name);
+      ok(!result.done, name);
+      deepStrictEqual([...result.value], [7], name);
+    }
+  },
+};
+
+export const byobReadAnsweredInPartsByRequestAlone = {
+  async test() {
+    let request;
+    let result;
+    readByRequestAlone((r) => (request ??= r), { min: 3 }).then(
+      (r) => (result = r)
+    );
+    for (let i = 1; i <= 3; i++) {
+      await collectGarbage();
+      strictEqual(result, undefined);
+      request.view[0] = i;
+      request.respond(1);
+    }
+    await collectGarbage();
+    deepStrictEqual([...result.value], [1, 2, 3]);
+  },
+};
+
+// A request that is not reachable itself must not keep its stream, also if the stream reaches it.
+export const abandonedByobRequestIsCollected = {
+  async test() {
+    const refs = [];
+    const abandon = {
+      'never asked for': () => {},
+      'dropped by the source': (c) => void c.byobRequest,
+      'kept by the source': (c, source) => (source.request = c.byobRequest),
+      'pointing to its controller': (c) => (c.byobRequest.controller = c),
+      closed: (c, source) => {
+        source.request = c.byobRequest;
+        c.close();
+        source.request.respond(0);
+      },
+      // With pedantic_wpt, close() makes a request that JavaScript has never seen.
+      'closed without a request': (c) => c.close(),
+      errored: (c, source) => {
+        source.request = c.byobRequest;
+        c.error(new Error('failed'));
+      },
+    };
+    for (const [name, act] of Object.entries(abandon)) {
+      for (let i = 0; i < 20; i++) {
+        const source = {
+          type: 'bytes',
+          pull(controller) {
+            if (!source.pulled) act(controller, source);
+            source.pulled = true;
+          },
+        };
+        const stream = new ReadableStream(source);
+        const reader = stream.getReader({ mode: 'byob' });
+        reader.read(new Uint8Array(8)).catch(() => {});
+        refs.push([name, new WeakRef(stream)]);
+      }
+      await collectGarbage();
+    }
+    await collectGarbage();
+    const left = refs.filter(([, ref]) => ref.deref()).map(([name]) => name);
+    // The last one may still be referenced from the stack.
+    ok(left.length <= 1, `not collected: ${left}`);
+  },
+};
+
+export const answeredByobRequestKeepsNothing = {
+  async test() {
+    let request;
+    let controller;
+    (() => {
+      new ReadableStream({
+        type: 'bytes',
+        pull(c) {
+          controller ??= new WeakRef(c);
+          request ??= c.byobRequest;
+        },
+      })
+        .getReader({ mode: 'byob' })
+        .read(new Uint8Array(8));
+    })();
+    await collectGarbage();
+    ok(controller.deref());
+    await collectGarbage();
+    request.respond(1);
+    await collectGarbage();
+    strictEqual(request.view, null);
+    strictEqual(controller.deref(), undefined);
+  },
+};
+
 export const byobReadCanceled = {
   async test() {
     let request;

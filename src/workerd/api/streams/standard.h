@@ -512,7 +512,8 @@ class ReadableStreamBYOBRequest: public jsg::Object {
  public:
   ReadableStreamBYOBRequest(jsg::Lock& js,
       kj::Own<ByteQueue::ByobRequest> readRequest,
-      kj::Rc<WeakRef<ReadableByteStreamController>> controller);
+      kj::Rc<WeakRef<ReadableByteStreamController>> controller,
+      kj::Maybe<jsg::JsRef<jsg::JsValue>> controllerHandle);
 
   KJ_DISALLOW_COPY_AND_MOVE(ReadableStreamBYOBRequest);
 
@@ -547,6 +548,13 @@ class ReadableStreamBYOBRequest: public jsg::Object {
   struct Impl {
     kj::Own<ByteQueue::ByobRequest> readRequest;
     kj::Rc<WeakRef<ReadableByteStreamController>> controller;
+    // Keeps the controller alive while JavaScript can still answer this request, as in the spec,
+    // where the request holds its controller. The source may keep nothing but the request, and the
+    // pending read lives only as long as the controller. This is a traced reference to the
+    // controller's JavaScript wrapper, not a jsg::Ref, so that the C++ ownership graph stays
+    // acyclic: the controller owns this request. It is none only if the controller has no wrapper,
+    // and then JavaScript cannot have asked it for a request.
+    kj::Maybe<jsg::JsRef<jsg::JsValue>> controllerHandle;
     jsg::JsRef<jsg::JsUint8Array> view;
 
     size_t originalBufferByteLength;
@@ -554,7 +562,8 @@ class ReadableStreamBYOBRequest: public jsg::Object {
 
     Impl(jsg::Lock& js,
         kj::Own<ByteQueue::ByobRequest> readRequest,
-        kj::Rc<WeakRef<ReadableByteStreamController>> controller);
+        kj::Rc<WeakRef<ReadableByteStreamController>> controller,
+        kj::Maybe<jsg::JsRef<jsg::JsValue>> controllerHandle);
 
     void updateView(jsg::Lock& js);
   };

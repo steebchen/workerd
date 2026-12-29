@@ -236,10 +236,14 @@ Different from upstream:
   code, so `ReadableImpl::close()` and `doError()` also make pending reads strong before they drop
   the queue, and `ConsumerImpl::cancel()` and `cancelPendingReads()` take the reads out before they
   settle them, in the order upstream uses.
+- A `ReadableStreamBYOBRequest` also traces its controller. Upstream does not, up to at least
+  `432f5e92f`, so there a byte source that keeps nothing but the request loses its stream, and the
+  read never settles.
 - Only the reads of the stream queues use `jsg::TracedOwn`. Upstream also moved other places to it
   that already held their handles safely, and added a clang-tidy check for new ones.
 
-Take upstream's version when moving to v1.20261217.1 or later.
+Take upstream's version when moving to v1.20261217.1 or later, and keep the reference from the
+request to its controller unless upstream has one by then.
 
 Tests: `tracing-test.c++`, `memory-test.c++` and `streams-pending-gc-test.js` from upstream,
 `streams-pending-settle-gc-test.js` (reads that are answered late, canceled, errored or released
