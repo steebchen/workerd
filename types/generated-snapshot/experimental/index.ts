@@ -4530,6 +4530,7 @@ export interface WorkerLoader {
     getCode: () => WorkerLoaderWorkerCode | Promise<WorkerLoaderWorkerCode>,
   ): WorkerStub;
   load(code: WorkerLoaderWorkerCode): WorkerStub;
+  drop(name: string): boolean;
 }
 export interface WorkerLoaderModule {
   js?: string;

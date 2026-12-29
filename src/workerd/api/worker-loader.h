@@ -141,9 +141,15 @@ class WorkerLoader: public jsg::Object {
   // Shortcut for `get(null, () => code)`.
   jsg::Ref<WorkerStub> load(jsg::Lock& js, WorkerCode code);
 
+  // Removes the Worker that is cached under `name`, so that the next `get()` loads it again. What
+  // already uses the Worker goes on, and its memory is freed after that. Returns false if there is
+  // no such Worker.
+  bool drop(kj::String name);
+
   JSG_RESOURCE_TYPE(WorkerLoader) {
     JSG_METHOD(get);
     JSG_METHOD(load);
+    JSG_METHOD(drop);
 
     JSG_TS_ROOT();
   }

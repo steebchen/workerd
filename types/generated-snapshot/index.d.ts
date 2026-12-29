@@ -4173,6 +4173,7 @@ interface WorkerLoader {
     getCode: () => WorkerLoaderWorkerCode | Promise<WorkerLoaderWorkerCode>,
   ): WorkerStub;
   load(code: WorkerLoaderWorkerCode): WorkerStub;
+  drop(name: string): boolean;
 }
 interface WorkerLoaderModule {
   js?: string;
