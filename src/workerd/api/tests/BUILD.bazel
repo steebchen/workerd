@@ -868,6 +868,16 @@ wd_test(
 )
 
 wd_test(
+    src = "streams-pending-gc-test.wd-test",
+    data = ["streams-pending-gc-test.js"],
+)
+
+wd_test(
+    src = "streams-pending-settle-gc-test.wd-test",
+    data = ["streams-pending-settle-gc-test.js"],
+)
+
+wd_test(
     src = "streams-byob-close-reentry-test.wd-test",
     args = ["--experimental"],
     data = ["streams-byob-close-reentry-test.js"],
@@ -1330,6 +1340,12 @@ wd_test(
     src = "worker-loader-memory-limit-test.wd-test",
     args = ["--experimental"],
     data = ["worker-loader-memory-limit-test.js"],
+)
+
+wd_test(
+    src = "worker-loader-drop-test.wd-test",
+    args = ["--experimental"],
+    data = ["worker-loader-drop-test.js"],
 )
 
 wd_test(

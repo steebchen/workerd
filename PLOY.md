@@ -83,10 +83,19 @@ soft memory budget per loader binding:
   `loader.get()` for that name calls the code callback again and loads a fresh isolate.
 - Each eviction is logged at WARNING (visible at the default log level, and as a JSON line under
   `logging.structuredLogging`): `evicted dynamic Worker from loader cache; namespace = <binding>;
-  name = <name>; memoryUsage = <bytes>; totalCachedMemory = <bytes>; maxCachedMemory = <bytes>;
-  droppedWorkers = <count>; droppedMemory = <bytes>`. Count these per `name` to spot a Worker that
-  is evicted and reloaded repeatedly. The last two are the copies that were removed from the cache
-  and are still in use: evicting others cannot free that memory.
+  name = <name>; memoryUsage = <bytes>; liveMemory = <bytes>; totalCachedMemory = <bytes>;
+  maxCachedMemory = <bytes>; droppedWorkers = <count>; droppedMemory = <bytes>`. Count these per
+  `name` to spot a Worker that is evicted and reloaded repeatedly. The last two are the copies that
+  were removed from the cache and are still in use: evicting others cannot free that memory.
+- `memoryUsage` is what the Worker was charged, garbage included. `liveMemory` is what was left of it
+  after V8's last full garbage collection: the heap at its end, and the least external memory
+  measured since, because V8 frees buffers a while later. What the Worker has added since that
+  collection is not in it, garbage or not. The field is left out if V8 has not done a full garbage
+  collection in this copy yet. It is only for the log: the cache budget counts `memoryUsage`.
+- A Worker whose code callback fails is not kept: requests that wait for this load get the error, and
+  the next `loader.get()` for that name calls the callback again. Upstream keeps the failure for the
+  life of the process. A Worker that was fetched but fails to start is still kept, as its startup
+  would otherwise run again for every request.
 - Zero (the default) keeps upstream's unbounded behavior. Bindings that share an `id` must use the
   same budget. Unnamed (`loader.load()`) Workers are not cached and not counted.
 - Implementation: `WorkerLoaderNamespace` in `src/workerd/server/server.c++`. Tests:
@@ -191,13 +200,12 @@ MiB: 512 MiB are 537 MB here.
 - `megabytes` is what the copy was charged when it was measured last: V8 heap, external memory and
   source, garbage included. `megabytes = loading` is a copy that has no size yet, because it is still
   loading. It does not mean that the copy is busy with a request.
-- `liveMegabytes` is the size that is compared with the budget and the limit. It takes the heap as it
-  was after V8's last full garbage collection, if that is less than now. So a copy can have many
-  `megabytes` and rightly stay. What it has added since that collection is not in it, garbage or not.
+- `liveMegabytes` is `liveMemory` of the eviction line above: what was left after V8's last full
+  garbage collection. So a copy can have many `megabytes` and rightly stay. The budget and the limit
+  are compared with the same heap, but with all buffers that are there now. A copy that stays above
+  one of them is collected before anything happens to it.
 - Without `liveMegabytes`, V8 has not done a full garbage collection in this copy yet, which is
-  common below a few hundred MB. Nobody knows then how much of `megabytes` is garbage, and
-  `megabytes` is compared with the budget and the limit. A copy that stays above one of them is
-  collected before anything happens to it, and has the number from then on.
+  common below a few hundred MB. Nobody knows then how much of `megabytes` is garbage.
 - Writing the line measures nothing: it enters no isolate, collects no garbage and waits for nothing.
   Without any of the limits above, this setting turns the 5-second check on.
 - `processMegabytes` is the memory of the process that is not backed by files, on Linux. What it has
@@ -208,6 +216,33 @@ Set it on one loader only, as the memory of the process includes all of them.
 
 Implementation: `reportLoadedWorkers()` in `src/workerd/server/server.c++`. Test:
 `ploy/smoke-test/loaded-workers.mjs`.
+
+### Dropping a Worker from the Worker Loader cache
+
+Upstream has no way to remove a named Worker, so one that the app will not use again stays in memory
+for the life of the process, or until a budget evicts it. This build adds `drop()`:
+
+```js
+const wasCached = env.loader.drop(name);
+```
+
+- The Worker is removed from the cache at once, and the next `loader.get()` for that name calls the
+  code callback again and loads a fresh isolate. Returns `false` if no Worker is cached under that
+  name; nothing is loaded in that case.
+- What already uses the dropped copy goes on: requests, streams, WebSockets, stubs and entrypoints
+  that were taken from it. Its memory is freed after the last of them has ended, as for a copy that
+  was evicted. Until then it is counted in `droppedWorkers` and `droppedMemory`, and
+  `workerMemoryLimitBytes` still applies to it.
+- `waitUntil()` work goes on, too, for at most 10 minutes after nothing else uses the copy any more.
+  Work that is still running then is canceled where it is, without an exception that the Worker
+  could catch, the memory is freed, and `canceled background work of a dynamic Worker that nothing
+  uses any more` is logged with the name. Work that must not be lost belongs in a request that
+  something waits for, or must be safe to repeat.
+- A Worker that is dropped while it is loading finishes loading for the requests that wait for it.
+- Stops and drops at the memory limits are remembered by name, so `drop()` does not end a pause.
+- Implementation: `WorkerLoaderNamespace::dropIsolate()` in `src/workerd/server/server.c++`. Tests:
+  `src/workerd/api/tests/worker-loader-drop-test.js` and `ploy/smoke-test/drop.sh`, which checks
+  that the process gives the memory back, and only after open streams have ended.
 
 ### Body sizes and content type in tail events
 
@@ -257,6 +292,42 @@ the worker's memory grew with every request that did so. Frames now trace their 
   collected), `als-values-gc-test.js` (values stay while a request, stream, timer, promise or
   captured frame needs them) and `ploy/smoke-test/async-context.mjs`, which `run.sh` starts. It sends
   requests to a tenant shaped like a Next.js server and fails when its heap grows.
+
+## Pending stream reads are traced
+
+A read of a `ReadableStream` that nothing answers was held with a strong handle. Its promise reaches
+the reader and the stream, so a stream that was abandoned with a read pending was never collected,
+nor anything its source reached. Pending reads are now traced through the controller that can answer
+them. Backported from upstream:
+
+- `612c95ac8` "Add jsg::TracedOwn so visited handles survive their owner moving"
+- `4ce968ae1` "Reject refcounted types in jsg::TracedOwn"
+- `04995b93c` "Make pending reads strong on cancel and guard TracedOwn moves in GC"
+- `1903eeea6` "Log TracedOwn moves during GC finalization in release builds"
+- `afc96a0af` "Remove the gc-complete-tracing autogate" (first released in v1.20261217.1)
+
+Different from upstream:
+
+- There is no autogate. The change is always on, as it is upstream since the last commit.
+- Upstream rewrote how a queue closes (`bc7398b21`) before these commits. This base has the older
+  code, so `ReadableImpl::close()` and `doError()` also make pending reads strong before they drop
+  the queue, and `ConsumerImpl::cancel()` and `cancelPendingReads()` take the reads out before they
+  settle them, in the order upstream uses.
+- A `ReadableStreamBYOBRequest` also traces its controller. Upstream does not, up to at least
+  `432f5e92f`, so there a byte source that keeps nothing but the request loses its stream, and the
+  read never settles.
+- Only the reads of the stream queues use `jsg::TracedOwn`. Upstream also moved other places to it
+  that already held their handles safely, and added a clang-tidy check for new ones.
+
+Take upstream's version when moving to v1.20261217.1 or later, and keep the reference from the
+request to its controller unless upstream has one by then.
+
+Tests: `tracing-test.c++`, `memory-test.c++` and `streams-pending-gc-test.js` from upstream,
+`streams-pending-settle-gc-test.js` (reads that are answered late, canceled, errored or released
+after a collection still settle, and abandoned ones are collected) and the `abandoned read` case of
+`ploy/smoke-test/async-context.mjs`. `.github/workflows/ploy-asan.yml` runs the stream and tracing
+tests with AddressSanitizer, some of them with a collection at every await, for pull requests that
+touch this code.
 
 ## Releasing
 

@@ -4863,6 +4863,8 @@ class Server::WorkerService final: public Service,
       kj::Maybe<kj::String> name,
       kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) override;
 
+  bool dropIsolate(uint loaderChannel, kj::StringPtr name) override;
+
  public:
   struct MemoryUsage {
     size_t heap;
@@ -5640,6 +5642,17 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     }
   }
 
+  // Removes a Worker from the cache because the app asked for it. What still uses this copy goes on;
+  // see retire() for when it is freed.
+  bool dropIsolate(kj::StringPtr name) {
+    if (unlinked) return false;
+    KJ_IF_SOME(entry, isolates.find(name)) {
+      auto worker = entry.stub->getWorker().addRef();
+      return dropFromCache(*worker);
+    }
+    return false;
+  }
+
  private:
   // How often the memory of all copies is checked.
   static constexpr kj::Duration MEMORY_CHECK_INTERVAL = 5 * kj::SECONDS;
@@ -5693,6 +5706,8 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     kj::Maybe<kj::Rc<WorkerService>> service;  // null if still starting up, or if that failed
     bool startupFailed = false;
     size_t retainedSourceSize = 0;
+    // The app's callback has returned the code.
+    bool sourceFetched = false;
 
     bool cached = false;
     kj::TimePoint loadedAt;
@@ -6258,6 +6273,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) {
       auto source = co_await fetchSource();
       co_await source.ensureAllResolved();
+      worker->sourceFetched = true;
       worker->retainedSourceSize = source.estimatedRetainedSize;
       static const kj::HashMap<kj::String, ActorConfig> EMPTY_ACTOR_CONFIGS;
 
@@ -6531,9 +6547,13 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
 void Server::WorkerLoaderNamespace::retainWhileStarting(kj::Rc<WorkerStubImpl>& stub) {
   auto selfRef = stub.addRef();
-  startupTasks.add(
-      stub->whenStartupDone().then([prevent = kj::mv(selfRef)]() { /* prevent dropped here */ },
-          [](kj::Exception&&) { /* startup failed; prevent dropped here */ }));
+  startupTasks.add(stub->whenStartupDone()
+                       .then([]() {}, [this, &stub = *stub](kj::Exception&&) {
+    // If the app could not provide the code, the next request may have more luck. A Worker that
+    // failed to start stays, as it would fail again, and would run its startup for every request.
+    auto& worker = stub.getWorker();
+    if (!worker.sourceFetched) dropFromCache(worker);
+  }).attach(kj::mv(selfRef)));
 }
 
 void Server::unlinkWorkerLoaders() {
@@ -6553,6 +6573,14 @@ kj::Own<WorkerStubChannel> Server::WorkerService::loadIsolate(uint loaderChannel
   KJ_REQUIRE(loaderChannel < channels.workerLoaders.size(), "invalid worker loader channel number");
 
   return channels.workerLoaders[loaderChannel]->loadIsolate(kj::mv(name), kj::mv(fetchSource));
+}
+
+bool Server::WorkerService::dropIsolate(uint loaderChannel, kj::StringPtr name) {
+  auto& channels =
+      KJ_REQUIRE_NONNULL(ioChannels.tryGet<LinkedIoChannels>(), "link() has not been called");
+  KJ_REQUIRE(loaderChannel < channels.workerLoaders.size(), "invalid worker loader channel number");
+
+  return channels.workerLoaders[loaderChannel]->dropIsolate(name);
 }
 
 static MainModuleIsPython isPythonMainModule(config::Worker::Reader conf) {

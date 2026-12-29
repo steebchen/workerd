@@ -1,0 +1,70 @@
+name: Ploy address sanitizer
+
+# Runs the tests of streams and of garbage collection with AddressSanitizer, which stops at the first
+# use of memory that was freed already. The release build has no such check.
+on:
+  pull_request:
+    branches:
+      - ploy/main
+    paths:
+      - '.github/workflows/ploy-asan.yml'
+      - 'src/workerd/api/streams/**'
+      - 'src/workerd/jsg/**'
+      - 'patches/v8/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ploy-asan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  asan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          # Keep the Android SDK: rules_android fails analysis when ANDROID_HOME points nowhere.
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/.ghcup /usr/share/swift || true
+          sudo docker image prune --all --force || true
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          show-progress: false
+      - name: Setup runner
+        uses: ./.github/actions/setup-runner
+        with:
+          GOOGLESOURCE_COOKIE: ''
+      - name: Build and test
+        timeout-minutes: 330
+        run: |
+          # The tag filters are cleared because the gc-stress variants are off by default. Nothing is
+          # cached: these builds would push those of ploy-release.yml out of the repository's cache.
+          bazel test --config=ci --config=ci-linux-asan --disk_cache= \
+            --test_tag_filters= --build_tag_filters= --test_output=errors --test_summary=detailed \
+            //src/workerd/jsg:async-context-test@ \
+            //src/workerd/jsg:memory-test@ \
+            //src/workerd/jsg:tracing-test@ \
+            //src/workerd/api:streams/draining-read-uaf-test@ \
+            //src/workerd/api:streams/pendingabort-gc-uaf-test@ \
+            //src/workerd/api:streams/queue-test@ \
+            //src/workerd/api:streams/standard-test@ \
+            //src/workerd/api/tests:streams-byob-close-reentry-test@ \
+            //src/workerd/api/tests:streams-byte-cancel-uaf-test@ \
+            //src/workerd/api/tests:streams-byte-handlePush-uaf-test@ \
+            //src/workerd/api/tests:streams-consumer-reentry-gc-test@ \
+            //src/workerd/api/tests:streams-pending-gc-test@ \
+            //src/workerd/api/tests:streams-pending-settle-gc-test@ \
+            //src/workerd/api/tests:streams-pending-settle-gc-test@all-compat-flags \
+            //src/workerd/api/tests:streams-pending-settle-gc-test@gc-stress \
+            //src/tests/streams/piping:piping-cpp@ \
+            //src/tests/streams/readable:readable-cpp@ \
+            //src/tests/streams/readable:readable-cpp@gc-stress \
+            //src/tests/streams/readable:readable-cpp-legacy@ \
+            //src/tests/streams/readable-byte:readable-byte-cpp@ \
+            //src/tests/streams/readable-byte:readable-byte-cpp@gc-stress \
+            //src/tests/streams/transform:transform-cpp@

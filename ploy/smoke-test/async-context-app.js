@@ -53,6 +53,16 @@ async function route(url, env) {
       return new Response(stream(46, 20), {
         headers: { 'content-type': 'text/x-component' },
       });
+    case '/abandoned': {
+      const rows = render(100);
+      const chunks = new ReadableStream({
+        start: (controller) => controller.enqueue(`rows ${rows.length}`),
+      }).getReader();
+      const { value } = await chunks.read();
+      // Nothing follows, and nobody waits for it.
+      chunks.read();
+      return new Response(value);
+    }
     case '/lookup': {
       const found = await env.ASSETS.fetch('http://assets/missing.js');
       workStore.getStore().lookup = found;

@@ -123,6 +123,10 @@ jsg::Ref<WorkerStub> WorkerLoader::load(jsg::Lock& js, WorkerCode code) {
   return js.alloc<WorkerStub>(ioctx.addObject(kj::mv(isolateChannel)));
 }
 
+bool WorkerLoader::drop(kj::String name) {
+  return IoContext::current().getIoChannelFactory().dropIsolate(channel, name);
+}
+
 DynamicWorkerSource WorkerLoader::toDynamicWorkerSource(jsg::Lock& js,
     IoContext& ioctx,
     CompatibilityDateValidation compatDateValidation,
