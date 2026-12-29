@@ -1,0 +1,110 @@
+name: Ploy runtime proof
+
+# Not for merging. Runs the end-to-end tests of Ploy's handler and the memory measurements with a
+# build of this repository, next to the release that is in use.
+on:
+  push:
+    branches:
+      - test/runtime-proof
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  BUILD_RUN: '52467981976'
+  RELEASE: v1.20261012.1-ploy.13
+  PLOY_COMMIT: 86ef232f9a78abf6345334e12580679feac5575c
+
+jobs:
+  proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [linux-64, linux-arm64]
+        part: [tests, memory]
+        include:
+          - arch: linux-64
+            runner: ubuntu-22.04
+          - arch: linux-arm64
+            runner: ubuntu-22.04-arm
+    name: ${{ matrix.part }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: meetploy/ploy
+          ref: ${{ env.PLOY_COMMIT }}
+          path: ploy-repo
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.13.1
+      - name: Get both builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/bin && cd /tmp/bin
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name workerd-${{ matrix.arch }}
+          gunzip -c workerd-${{ matrix.arch }}.gz > new
+          gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" --pattern workerd-${{ matrix.arch }}.gz --output released.gz
+          gunzip released.gz
+          chmod +x new released
+          gh run view "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --json headSha,conclusion
+          sha256sum workerd-${{ matrix.arch }}.gz new released
+          uname -m && lscpu | grep 'Model name' || true
+      - name: Build the handler
+        working-directory: ploy-repo
+        env:
+          HUSKY: '0'
+        run: |
+          npm i -g pnpm@10.28.1
+          pnpm install --frozen-lockfile --ignore-scripts --filter ploy --filter 'handler...'
+          pnpm --filter 'handler...' build
+      - name: End-to-end tests of unloading replaced deployments, three times
+        if: matrix.part == 'tests'
+        working-directory: ploy-repo
+        env:
+          WORKERD_BIN: /tmp/bin/new
+          E2E_TEST: 'true'
+        run: |
+          for i in 1 2 3; do
+            npx vitest run -c vitest/vitest.e2e.config.mts apps/handler/src/old-copies.e2e.ts --reporter=verbose --reporter=json --outputFile.json=/tmp/e2e.json
+            node -e 'const r = require("/tmp/e2e.json"); if (r.numPassedTests !== 6) throw new Error("passed: " + r.numPassedTests)'
+          done
+      - name: Build the Next.js app
+        working-directory: ploy/proof/app
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          npm i --no-audit --no-fund --legacy-peer-deps
+          # The same patch as Ploy's builder applies for Next.js 16.4.
+          sed -i 's/{\*-manifest,required-server-files,prefetch-hints}.json/{*-manifest,required-server-files,prefetch-hints,preview-props}.json/g' \
+            node_modules/@opennextjs/cloudflare/dist/cli/build/patches/plugins/load-manifest.js
+          npx opennextjs-cloudflare build
+          npx wrangler deploy --dry-run --outdir dist
+      - name: Prepare the configurations
+        working-directory: ploy-repo
+        run: |
+          sed 's/^const config :Workerd.Config = ($/&\n  v8Flags = ["--expose-gc"],/' apps/handler/workerd.capnp > apps/handler/workerd.gc.capnp
+          grep -q expose-gc apps/handler/workerd.gc.capnp
+          for build in new released; do
+            cp apps/handler/workerd.capnp apps/handler/workerd.$build.capnp
+            sh infra/configure-workerd-loader.sh apps/handler/workerd.$build.capnp /tmp/bin/$build
+          done
+      - name: Memory per request, and big streams
+        if: matrix.part == 'tests'
+        run: node ploy/proof/measure.mjs released=/tmp/bin/released new=/tmp/bin/new
+        env:
+          HANDLER_DIR: ${{ github.workspace }}/ploy-repo/apps/handler
+          APP_DIR: ${{ github.workspace }}/ploy/proof/app
+          REQUESTS: '1000'
+      - name: Memory of the whole process
+        if: matrix.part == 'memory'
+        run: node ploy/proof/measure.mjs released=/tmp/bin/released new=/tmp/bin/new
+        env:
+          HANDLER_DIR: ${{ github.workspace }}/ploy-repo/apps/handler
+          APP_DIR: ${{ github.workspace }}/ploy/proof/app
+          PLATEAU: '1'
