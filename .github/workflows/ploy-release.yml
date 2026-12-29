@@ -77,6 +77,19 @@ jobs:
             //src/workerd/api/node/tests:als-gc-test@ \
             //src/workerd/api/node/tests:als-values-gc-test@ \
             //src/workerd/jsg:async-context-test@ \
+            //src/workerd/jsg:memory-test@ \
+            //src/workerd/jsg:tracing-test@ \
+            //src/workerd/api:streams/draining-read-uaf-test@ \
+            //src/workerd/api:streams/queue-test@ \
+            //src/workerd/api:streams/standard-test@ \
+            //src/workerd/api/tests:streams-pending-gc-test@ \
+            //src/workerd/api/tests:streams-pending-settle-gc-test@ \
+            //src/workerd/api/tests:streams-pending-settle-gc-test@all-compat-flags \
+            //src/tests/streams/piping:piping-cpp@ \
+            //src/tests/streams/readable:readable-cpp@ \
+            //src/tests/streams/readable:readable-cpp-legacy@ \
+            //src/tests/streams/readable-byte:readable-byte-cpp@ \
+            //src/tests/streams/transform:transform-cpp@ \
             //src/workerd/api/tests:worker-loader-cpu-limit-test@ \
             //src/workerd/api/tests:worker-loader-eviction-test@ \
             //src/workerd/api/tests:worker-loader-limits-test@ \

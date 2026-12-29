@@ -112,7 +112,71 @@ class ValueBox: public jsg::Object {
   }
 };
 
+// A heap object whose handles the queue holding it visits.
+struct QueuedItem {
+  kj::Maybe<jsg::Value> value;
+  kj::Maybe<jsg::Ref<GcDetector>> detector;
+
+  void visitForGc(GcVisitor& visitor) {
+    visitor.visit(value, detector);
+  }
+};
+
+class ItemQueue: public jsg::Object {
+ public:
+  static jsg::Ref<ItemQueue> constructor(jsg::Lock& js) {
+    return js.alloc<ItemQueue>();
+  }
+
+  ~ItemQueue() noexcept(false) {
+    if (movesItemWhenDestroyed && !items.empty()) {
+      auto moved = kj::mv(items.back());
+    }
+  }
+
+  // Makes the destructor move the last item out, which is a bug when the GC finalizes the queue.
+  void moveItemWhenDestroyed() {
+    movesItemWhenDestroyed = true;
+  }
+
+  void pushValue(jsg::Value value) {
+    items.add(TracedOwn(kj::heap(QueuedItem{.value = kj::mv(value)})));
+  }
+
+  void pushDetector(jsg::Ref<GcDetector> detector) {
+    items.add(TracedOwn(kj::heap(QueuedItem{.detector = kj::mv(detector)})));
+  }
+
+  kj::Vector<TracedOwn<QueuedItem>> items;
+  bool movesItemWhenDestroyed = false;
+
+  JSG_RESOURCE_TYPE(ItemQueue) {
+    JSG_METHOD(pushValue);
+    JSG_METHOD(pushDetector);
+    JSG_METHOD(moveItemWhenDestroyed);
+  }
+
+ private:
+  void visitForGc(GcVisitor& visitor) {
+    visitor.visitAll(items);
+  }
+};
+
 struct TraceTestContext: public Object, public ContextGlobal {
+  // An item taken out of an ItemQueue. Nothing visits it.
+  kj::Maybe<kj::Own<QueuedItem>> taken;
+
+  void take(jsg::Ref<ItemQueue> queue) {
+    auto item = kj::mv(queue->items.back());
+    queue->items.removeLast();
+    taken = item.release();
+  }
+
+  void putBack(jsg::Ref<ItemQueue> queue) {
+    queue->items.add(TracedOwn(KJ_ASSERT_NONNULL(kj::mv(taken))));
+    taken = kj::none;
+  }
+
   kj::Maybe<jsg::Ref<NumberBox>> strongRef;
   // A strong reference to a NumberBox which may be get and set.
 
@@ -149,6 +213,9 @@ struct TraceTestContext: public Object, public ContextGlobal {
     JSG_NESTED_TYPE(NumberBoxHolder);
     JSG_NESTED_TYPE(GcDetector);
     JSG_NESTED_TYPE(ValueBox);
+    JSG_NESTED_TYPE(ItemQueue);
+    JSG_METHOD(take);
+    JSG_METHOD(putBack);
     JSG_METHOD(makeGcDetectorPair);
     JSG_METHOD(makeGcDetectorBoxPair);
     JSG_METHOD_NAMED(assert, assert_);
@@ -162,7 +229,8 @@ JSG_DECLARE_ISOLATE_TYPE(TraceTestIsolate,
     NumberBoxHolder,
     GcDetector,
     GcDetectorBox,
-    ValueBox);
+    ValueBox,
+    ItemQueue);
 
 KJ_TEST("GC collects objects when expected") {
   Evaluator<TraceTestContext, TraceTestIsolate> e(v8System);
@@ -267,6 +335,84 @@ KJ_TEST("GC collects objects when expected") {
   )",
       "undefined", "undefined");
 }
+
+KJ_TEST("TracedOwn keeps an object's handles alive after it leaves the owner that visited it") {
+  Evaluator<TraceTestContext, TraceTestIsolate> e(v8System);
+
+  // A jsg::Value taken out of a traced queue stays alive after the queue is collected.
+  e.expectEval(R"(
+    let pair = makeGcDetectorPair();
+    let b = pair[1];
+    (() => {
+      const queue = new ItemQueue();
+      queue.pushValue(pair[0]);
+      pair = null;
+      gc();  // traces the queued value
+      take(queue);
+    })();
+    gc();
+    assert(!b.siblingCollected, "a value taken out of a traced queue was collected");
+  )",
+      "undefined", "undefined");
+
+  // So does a jsg::Ref, and a different queue can then visit it.
+  e.expectEval(R"(
+    let pair = makeGcDetectorPair();
+    let b = pair[1];
+    (() => {
+      const queue = new ItemQueue();
+      queue.pushDetector(pair[0]);
+      pair = null;
+      gc();
+      take(queue);
+    })();
+    gc();
+    assert(!b.siblingCollected, "a Ref taken out of a traced queue was collected");
+    (() => {
+      const other = new ItemQueue();
+      putBack(other);
+      gc();
+      assert(!b.siblingCollected, "a Ref put in a live queue was collected");
+    })();
+    gc();
+    assert(b.siblingCollected, "a Ref left in a dead queue was not collected");
+  )",
+      "undefined", "undefined");
+
+  // A value still in the queue is collected with the queue, even when it refers to the queue.
+  e.expectEval(R"(
+    let pair = makeGcDetectorPair();
+    let b = pair[1];
+    (() => {
+      const queue = new ItemQueue();
+      pair[0].queue = queue;
+      queue.pushValue(pair[0]);
+      pair = null;
+      gc();  // A handle added to an object that has a wrapper stays strong until a trace visits it.
+    })();
+    gc();
+    assert(b.siblingCollected, "a queue holding a cycle through its items was not collected");
+  )",
+      "undefined", "undefined");
+}
+
+// Debug builds abort at the move instead.
+#ifndef KJ_DEBUG
+KJ_TEST("moving a TracedOwn during GC finalization logs an error in release builds") {
+  Evaluator<TraceTestContext, TraceTestIsolate> e(v8System);
+  KJ_EXPECT_LOG(ERROR, "TracedOwn moved during GC finalization");
+  e.expectEval(R"(
+    (() => {
+      const queue = new ItemQueue();
+      queue.pushValue({});
+      queue.moveItemWhenDestroyed();
+      gc();  // traces the queued value
+    })();
+    gc();  // finalizes the queue, whose destructor moves the value
+  )",
+      "undefined", "undefined");
+}
+#endif
 
 KJ_TEST("TracedReference usage does not lead to crashes") {
   Evaluator<TraceTestContext, TraceTestIsolate> e(v8System);
