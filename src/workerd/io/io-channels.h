@@ -481,6 +481,12 @@ class IoChannelFactory: public virtual kj::Refcounted {
     JSG_FAIL_REQUIRE(Error, "Dynamic worker loading is not supported by this runtime.");
   }
 
+  // Remove a named Worker from the cache of a dynamic Worker loader binding. Whatever still uses it
+  // goes on. Returns false if no such Worker is cached.
+  virtual bool dropIsolate(uint loaderChannel, kj::StringPtr name) {
+    JSG_FAIL_REQUIRE(Error, "Dynamic worker loading is not supported by this runtime.");
+  }
+
   // Get the network for connecting to workerd debug ports.
   // This is used by the workerdDebugPort binding to connect to remote workerd instances.
   virtual kj::Network& getWorkerdDebugPortNetwork() {
