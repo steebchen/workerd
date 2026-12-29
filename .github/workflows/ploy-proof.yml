@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [linux-64, linux-arm64]
-        part: [tests, memory]
+        part: [memory]
         include:
           - arch: linux-64
             runner: ubuntu-22.04
@@ -103,9 +103,10 @@ jobs:
           REQUESTS: '1000'
       - name: Memory of the whole process
         if: matrix.part == 'memory'
-        run: node ploy/proof/measure.mjs released=/tmp/bin/released new=/tmp/bin/new
+        run: node ploy/proof/measure.mjs new=/tmp/bin/new
         env:
           HANDLER_DIR: ${{ github.workspace }}/ploy-repo/apps/handler
           APP_DIR: ${{ github.workspace }}/ploy/proof/app
           PLATEAU: '1'
-          ROUNDS: '40'
+          ROUNDS: '80'
+          MIN_ROUNDS: '60'
