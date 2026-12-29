@@ -5715,9 +5715,14 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
     // As of the last measurement.
     size_t memoryUsage = 0;
-    // The same without garbage, as the budget and the limit see it. None before V8's first full
-    // garbage collection, as nobody knows until then how much of the heap is garbage.
+    // The same without garbage, only for the log. None before V8's first full garbage collection, as
+    // nobody knows until then how much of it is garbage.
     kj::Maybe<size_t> liveMemoryUsage;
+    // External memory in use after the last full garbage collection. V8 frees the buffers it found
+    // unreachable a while after the collection, so this is the least that was measured since.
+    size_t externalAfterFullGc = 0;
+    // The number of full garbage collections when that was measured.
+    uint measuredFullGcCount = 0;
     kj::TimePoint nextWarning;
     // Replacing this copy would not help, so only the limit applies to it.
     bool keptOverBudget = false;
@@ -5824,8 +5829,14 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     auto usage = service.getCurrentMemoryUsage();
     worker.memoryUsage =
         saturatingAdd(saturatingAdd(usage.heap, usage.external), worker.retainedSourceSize);
-    if (worker.memoryLimit->getFullGcCount() > 0) {
-      worker.liveMemoryUsage = liveMemory(worker, usage);
+    auto fullGcCount = worker.memoryLimit->getFullGcCount();
+    if (fullGcCount > 0) {
+      worker.externalAfterFullGc = fullGcCount == worker.measuredFullGcCount
+          ? kj::min(worker.externalAfterFullGc, usage.external)
+          : usage.external;
+      worker.measuredFullGcCount = fullGcCount;
+      worker.liveMemoryUsage =
+          liveMemory(worker, {.heap = usage.heap, .external = worker.externalAfterFullGc});
     }
     KJ_IF_SOME(entry, findCached(worker)) {
       KJ_ASSERT(totalCachedMemory >= entry.memoryUsage);
@@ -5889,10 +5900,14 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       TRACE_EVENT("workerd", "WorkerLoaderNamespace::evict", "namespace", namespaceName.cStr(),
           "deployment", name.cStr(), "memoryUsage", memoryUsage, "totalCachedMemory",
           totalCachedMemory, "maxCachedMemory", memoryLimits.maxCachedMemoryBytes);
+      kj::String live;
+      KJ_IF_SOME(bytes, worker->liveMemoryUsage) {
+        live = kj::str("; liveMemory = ", bytes);
+      }
       // WARNING so that it shows at the default log level: embedders size the budget from these.
       KJ_LOG(WARNING,
           kj::str("evicted dynamic Worker from loader cache; namespace = ", namespaceName,
-              "; name = ", name, "; memoryUsage = ", memoryUsage, "; totalCachedMemory = ",
+              "; name = ", name, "; memoryUsage = ", memoryUsage, live, "; totalCachedMemory = ",
               totalCachedMemory, "; maxCachedMemory = ", memoryLimits.maxCachedMemoryBytes,
               "; droppedWorkers = ", droppedWorkers, "; droppedMemory = ", droppedMemory));
     }

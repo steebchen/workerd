@@ -1,9 +1,10 @@
-// Checks workerMemoryReportSeconds from the outside, with three processes side by side:
+// Checks workerMemoryReportSeconds from the outside, with four processes side by side:
 //
 // - few: large, small, dropped, loading and failed copies, and one with garbage. Each line has the
 //   right ones.
 // - many: more large copies than one line names.
 // - off: the same without the setting. Nothing is logged.
+// - evicted: a full cache. The line for each copy that has to go says how much of it was garbage.
 //
 // Usage: node loaded-workers.mjs <workerd binary>
 import { spawn } from 'node:child_process';
@@ -54,12 +55,13 @@ function parse(line) {
   };
 }
 
-async function scenario(port, settings, load) {
+async function scenario(port, settings, load, flags = '') {
   const file = join(dir, `${port}.capnp`);
   writeFileSync(
     file,
     `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
+  v8Flags = [${flags}],
   services = [(name = "main", worker = (
     modules = [(name = "main.js", esModule = embed "main.js")],
     compatibilityDate = "2025-09-15",
@@ -98,6 +100,9 @@ const config :Workerd.Config = (
       dropped: [...log.matchAll(/dropped dynamic Worker.*?name = (\w+)/g)].map(
         (m) => m[1]
       ),
+      evicted: log
+        .split('\n')
+        .filter((line) => line.includes('evicted dynamic Worker')),
       keptState: answer === 'holding 5',
     };
   } finally {
@@ -122,6 +127,14 @@ async function loadFew(get) {
   await sleep(17_000);
   await (await get('/garbage?name=garbage&mib=25')).text();
 }
+// The two copies loaded first have to go for the last one. Only the second one was ever collected, and
+// has made garbage since: buffers, which are not on V8's heap.
+async function loadTooMuch(get) {
+  await (await get('/?name=images&mib=30&buffers')).text();
+  await (await get('/collect?name=images')).text();
+  await (await get('/garbage?name=images&mib=40&buffers')).text();
+  await (await get('/?name=last&mib=80')).text();
+}
 async function loadMany(get) {
   for (let i = 0; i < 23; i++)
     await (await get(`/?name=copy${i}&mib=${55 + i}`)).text();
@@ -130,12 +143,18 @@ async function loadMany(get) {
 const budget = `workerMemoryBudgetBytes = ${150 * MIB}`;
 const report = `workerMemoryReportSeconds = ${INTERVAL_S}`;
 try {
-  const [few, many, off] = await Promise.all([
+  const [few, many, off, full] = await Promise.all([
     scenario(8101, `${budget}, ${report}`, loadFew),
     scenario(8102, report, loadMany),
     scenario(8103, budget, loadFew),
+    scenario(
+      8104,
+      `maxCachedMemoryBytes = ${140 * MIB}`,
+      loadTooMuch,
+      '"--expose-gc"'
+    ),
   ]);
-  for (const line of [...few.lines, ...many.lines])
+  for (const line of [...few.lines, ...many.lines, ...full.evicted])
     console.log(`     ${line.trim()}`);
 
   const lines = few.lines.map(parse);
@@ -206,22 +225,22 @@ try {
     `${last.otherWorkers} of ${last.workers}: ${last.otherMegabytes}`
   );
 
-  const full = parse(many.lines.at(-1) ?? '');
-  const sizes = full.copies.map((c) => Number(c.megabytes));
-  const sum = sizes.reduce((a, b) => a + b, 0) + Number(full.otherMegabytes);
+  const crowded = parse(many.lines.at(-1) ?? '');
+  const sizes = crowded.copies.map((c) => Number(c.megabytes));
+  const sum = sizes.reduce((a, b) => a + b, 0) + Number(crowded.otherMegabytes);
   check('a line names at most 20 copies', sizes.length === 20, sizes.length);
   check(
     'the largest ones',
-    full.copies[0]?.name === 'copy22' &&
+    crowded.copies[0]?.name === 'copy22' &&
       sizes.every((size, i) => i === 0 || size <= sizes[i - 1]),
     sizes.join()
   );
   check(
     'and the rest is in the sum',
-    full.workers === '24' &&
-      full.otherWorkers === '4' &&
-      Math.abs(sum - Number(full.workerMegabytes)) <= 21,
-    `${sum} of ${full.workerMegabytes}`
+    crowded.workers === '24' &&
+      crowded.otherWorkers === '4' &&
+      Math.abs(sum - Number(crowded.workerMegabytes)) <= 21,
+    `${sum} of ${crowded.workerMegabytes}`
   );
   for (const [name, r] of Object.entries({ few, many })) {
     const size = Number(parse(r.lines.at(-1) ?? '').processMegabytes);
@@ -232,9 +251,36 @@ try {
     );
   }
 
+  const [small, images, ...rest] = full.evicted
+    .slice(0, 3)
+    .map((line) => ({ text: line, ...parse(line).copies[0] }));
+  check(
+    'a full cache evicts the copies that were used least recently',
+    small?.name === 'small' && images?.name === 'images' && !rest.length,
+    full.evicted.length
+  );
+  check(
+    'the line says what the copy was charged, with its garbage',
+    Number(images?.memoryUsage) >= 70 * MIB,
+    images?.memoryUsage
+  );
+  check(
+    'and what was left after the last full collection, without buffers that are garbage',
+    Number(images?.liveMemory) >= 30 * MIB &&
+      Number(images?.liveMemory) < 30 * MIB + 12 * MB,
+    images?.liveMemory
+  );
+  check(
+    'nothing is said of what is left if there was no full collection',
+    Number(small?.memoryUsage) >= 5 * MIB && !small.liveMemory,
+    small?.liveMemory ?? 'left out'
+  );
+
   check(
     'the line holds nothing of a tenant but its name',
-    !/made-up-secret/.test([...few.lines, ...many.lines].join()),
+    !/made-up-secret/.test(
+      [...few.lines, ...many.lines, ...full.evicted].join()
+    ),
     'secret'
   );
   for (const [name, r, dropped] of [
