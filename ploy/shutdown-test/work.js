@@ -39,6 +39,8 @@ export async function work(url, env, ctx) {
       ctx.waitUntil(later('done'));
     },
   };
+  // Tells the runner that the request is open and its time starts.
+  if (params.has('hold') || params.has('stream')) await report('open');
   if (params.has('hold')) await sleep(Number(params.get('hold')));
   kinds[url.pathname]();
   if (!params.has('stream')) return new Response('ok');

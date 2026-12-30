@@ -31,9 +31,10 @@ const repeat = Number(option('repeat') ?? 3);
 const config = fileURLToPath(new URL('config.capnp', import.meta.url));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const reported = new Set();
+// When each report arrived.
+const reported = new Map();
 const sink = createServer((request, response) => {
-  reported.add(request.url.slice(1));
+  reported.set(request.url.slice(1), performance.now());
   if (!request.url.endsWith('/hang')) response.end();
 });
 await once(sink.listen(0, '127.0.0.1'), 'listening');
@@ -117,7 +118,9 @@ async function start(flags, { env = {}, stderrFull = false } = {}) {
 
 // `wait` and `grace` are the flags. `killAfter` is when the process is killed, counted from SIGTERM.
 // `exit` is when it must end, `steps` which of the reports must arrive.
-const FAST = 250;
+// These cases must not use the wait of 5 seconds. They end within milliseconds, but not on a busy
+// machine.
+const FAST = 1000;
 const cases = [
   { name: 'idle', path: '/none?in=main', exit: [0, FAST] },
   {
@@ -301,6 +304,39 @@ const cases = [
   },
 ];
 
+// Without the flags, the process ends as soon as the open requests are done, and only one that never
+// ends keeps it until it is killed. How soon is measured from when the response must be complete, not
+// from SIGTERM, and with a lot of room: a wait for the work of these cases would take longer or let
+// a report through.
+const BASELINE_MARGIN = 1000;
+function checkBaseline(test, run, { opened, signaled, at }) {
+  const endless = isEndless(test);
+  const params = new URLSearchParams(test.path.split('?')[1]);
+  let expected = signaled;
+  if (endless) expected += test.killAfter;
+  else if (test.open)
+    expected = opened + Number(params.get('hold') ?? params.get('stream'));
+
+  const problems = [];
+  const late = Math.round(at - expected);
+  // Timers and the clocks of the two processes can be a little apart.
+  if (late < -50 || late > BASELINE_MARGIN)
+    problems.push(`exit ${late}ms after the expected time`);
+  const signal = endless ? 'SIGKILL' : null;
+  const code = endless ? null : 0;
+  if (run.signal !== signal || run.code !== code)
+    problems.push(`code ${run.code} signal ${run.signal}`);
+  if (run.responseOk === endless)
+    problems.push(
+      endless ? 'the endless response completed' : 'response was cut off'
+    );
+  if (run.done > 0) problems.push(`${run.done} reports`);
+  if (run.warned) problems.push('warned');
+  return problems;
+}
+
+const isEndless = (test) => test.open === true && test.signal !== undefined;
+
 const failures = [];
 const results = [];
 let nextId = 0;
@@ -321,14 +357,19 @@ for (const test of selected) {
     const server = await start(flags, test);
     const id = `r${nextId++}`;
     const response = request(`${server.origin}${test.path}&id=${id}`);
-    if (test.open) await sleep(200);
-    else if (!(await response).ok)
+    if (test.open) {
+      for (let i = 0; !reported.has(`${id}/open`); i++) {
+        if (i > 1000) throw new Error(`${test.name}: request did not start`);
+        await sleep(10);
+      }
+    } else if (!(await response).ok)
       throw new Error(`${test.name}: request failed`);
     const signaled = performance.now();
     server.child.kill('SIGTERM');
     const kill = setTimeout(
       () => server.child.kill('SIGKILL'),
-      test.killAfter ?? 12000
+      // Without the flags, only a request that never ends gets to be killed.
+      (baseline && !isEndless(test) ? undefined : test.killAfter) ?? 12000
     );
     const { code, signal, at } = await server.exited;
     clearTimeout(kill);
@@ -343,15 +384,10 @@ for (const test of selected) {
     };
     runs.push(run);
     if (baseline) {
-      // Only a request that never ends keeps the process.
-      const killed = test.open === true && test.signal !== undefined;
-      if (
-        run.done > 0 ||
-        run.warned ||
-        killed !== (signal !== null) ||
-        code > 0
-      )
-        failures.push(`${test.name}: ${JSON.stringify(run)}`);
+      const opened = reported.get(`${id}/open`);
+      const problems = checkBaseline(test, run, { opened, signaled, at });
+      if (problems.length > 0)
+        failures.push(`${test.name}: ${problems.join(', ')}`);
       continue;
     }
 
