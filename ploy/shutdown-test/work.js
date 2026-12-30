@@ -30,6 +30,8 @@ export async function work(url, env, ctx) {
           for (;;) {}
         })
       ),
+    // Written to stderr.
+    '/log': () => ctx.waitUntil(sleep(ms).then(() => console.error('log'))),
     '/reject': () => {
       ctx.waitUntil(
         sleep(50).then(() => Promise.reject(new Error('rejected on purpose')))

@@ -2,12 +2,23 @@
 //
 // Sends SIGTERM to a real workerd process with waitUntil() work left and checks what still finishes
 // and when the process ends. `--baseline` is for a binary without --shutdown-wait-until-ms: it runs
-// the same cases without the flags and only reports. `--latency-only` skips the shutdown cases.
-import { spawn } from 'node:child_process';
+// the same cases without the flags and only reports. `--latency-only` skips the shutdown cases,
+// `--only=<text>` runs just those with that text in their name, without the latency.
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  mkdtempSync,
+  openSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { Agent, createServer, get } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const args = process.argv.slice(2);
@@ -47,8 +58,27 @@ function request(url, agent) {
   });
 }
 
-async function start(flags, env = {}) {
+// A pipe that is full and that nothing reads, so that every write to `fd` blocks.
+function fullPipe() {
+  const directory = mkdtempSync(join(tmpdir(), 'shutdown-test-'));
+  const path = join(directory, 'pipe');
+  execFileSync('mkfifo', [path]);
+  const filler = openSync(path, constants.O_RDWR | constants.O_NONBLOCK);
+  const fd = openSync(path, constants.O_WRONLY);
+  rmSync(directory, { recursive: true });
+  for (const size of [4096, 1]) {
+    try {
+      for (;;) writeSync(filler, Buffer.alloc(size, '.'));
+    } catch (error) {
+      if (error.code !== 'EAGAIN') throw error;
+    }
+  }
+  return { fd, filler };
+}
+
+async function start(flags, { env = {}, stderrFull = false } = {}) {
   const port = await freePort();
+  const pipe = stderrFull ? fullPipe() : undefined;
   const child = spawn(
     binary,
     [
@@ -59,16 +89,22 @@ async function start(flags, env = {}) {
       `--external-addr=sink=127.0.0.1:${sink.address().port}`,
       ...flags,
     ],
-    { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] }
+    {
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', pipe?.fd ?? 'pipe'],
+    }
   );
   let output = '';
   child.stdout.on('data', (data) => (output += data));
-  child.stderr.on('data', (data) => (output += data));
-  const exited = once(child, 'exit').then(([code, signal]) => ({
-    code,
-    signal,
-    at: performance.now(),
-  }));
+  child.stderr?.on('data', (data) => (output += data));
+  const exited = once(child, 'exit').then(([code, signal]) => {
+    const at = performance.now();
+    if (pipe) {
+      closeSync(pipe.fd);
+      closeSync(pipe.filler);
+    }
+    return { code, signal, at };
+  });
   const origin = `http://127.0.0.1:${port}`;
   for (let i = 0; !(await request(`${origin}/none?in=main`)).ok; i++) {
     if (i > 200 || child.exitCode !== null)
@@ -200,7 +236,49 @@ const cases = [
     path: '/spin?in=main&ms=200',
     wait: 1000,
     exit: [1400, 1800],
-    code: 1,
+    code: 124,
+  },
+  // Nothing reads stderr in these, and the pipe is full.
+  {
+    name: 'task never yields, stderr full',
+    path: '/spin?in=main&ms=200',
+    stderrFull: true,
+    wait: 1000,
+    exit: [1400, 1800],
+    code: 124,
+  },
+  {
+    name: 'task blocks on a log line, stderr full',
+    path: '/log?in=tenant&ms=200',
+    stderrFull: true,
+    wait: 1000,
+    exit: [1400, 1800],
+    code: 124,
+  },
+  {
+    name: 'warning about a stuck task blocks, stderr full',
+    path: '/stuck?in=tenant',
+    stderrFull: true,
+    wait: 1000,
+    exit: [1400, 1800],
+    code: 124,
+  },
+  {
+    name: 'warning blocks after all of the grace is used, stderr full',
+    path: '/stuck?in=tenant&stream=1500',
+    open: true,
+    stderrFull: true,
+    wait: 5000,
+    grace: 1000,
+    exit: [1700, 2300],
+    code: 124,
+  },
+  {
+    name: 'task finishes, stderr full',
+    path: '/task?in=tenant',
+    stderrFull: true,
+    steps: ['done'],
+    exit: [150, 700],
   },
   {
     name: 'request never ends, killed',
@@ -225,7 +303,11 @@ const cases = [
 const failures = [];
 const results = [];
 let nextId = 0;
-for (const test of args.includes('--latency-only') ? [] : cases) {
+const only = option('only');
+const selected = args.includes('--latency-only')
+  ? []
+  : cases.filter((test) => test.name.includes(only ?? ''));
+for (const test of selected) {
   const runs = [];
   for (let i = 0; i < (test.repeat ?? repeat); i++) {
     const { wait = 5000, grace = 9000, steps = [] } = test;
@@ -235,7 +317,7 @@ for (const test of args.includes('--latency-only') ? [] : cases) {
           `--shutdown-wait-until-ms=${wait}`,
           `--shutdown-grace-period-ms=${grace}`,
         ];
-    const server = await start(flags, test.env);
+    const server = await start(flags, test);
     const id = `r${nextId++}`;
     const response = request(`${server.origin}${test.path}&id=${id}`);
     if (test.open) await sleep(200);
@@ -255,7 +337,7 @@ for (const test of args.includes('--latency-only') ? [] : cases) {
       code,
       signal,
       done: steps.filter((step) => reported.has(`${id}/${step}`)).length,
-      warned: server.output().includes('canceled waitUntil() work'),
+      warned: server.output().includes('gave up on waitUntil() work'),
       responseOk: (await response).ok,
     };
     runs.push(run);
@@ -306,7 +388,7 @@ const server = await start(
 );
 const agent = new Agent({ keepAlive: true, maxSockets: 1 });
 const latency = {};
-for (const where of ['main', 'tenant']) {
+for (const where of only ? [] : ['main', 'tenant']) {
   const times = [];
   for (let i = 0; i < 6000; i++) {
     const begin = performance.now();

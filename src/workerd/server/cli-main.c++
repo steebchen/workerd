@@ -106,16 +106,17 @@ constexpr capnp::ReaderOptions CONFIG_READER_OPTIONS = {
 // =======================================================================================
 
 #if !_WIN32
+// Status of a process that hardStop() ended, the same as timeout(1) uses.
+constexpr int HARD_STOP_STATUS = 124;
+
+// Only the status tells that this happened. A message could block for ever if nothing reads stderr,
+// which may be the very reason why the process is stuck.
 void hardStop(int) {
-  static constexpr char MESSAGE[] =
-      "waitUntil() work blocked the event loop during shutdown; exiting without cleanup\n";
-  // Only async-signal-safe calls are allowed here.
-  [[maybe_unused]] auto written = write(STDERR_FILENO, MESSAGE, sizeof(MESSAGE) - 1);
-  _exit(1);
+  _exit(HARD_STOP_STATUS);
 }
 
 // Exits the process if the result still exists a little after `limit`, even if JavaScript never
-// yields to the event loop.
+// yields to the event loop or a write to a log blocks it.
 kj::Own<void> armHardStop(kj::Duration limit) {
   constexpr auto MARGIN = 500 * kj::MILLISECONDS;
 

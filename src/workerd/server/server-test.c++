@@ -4679,7 +4679,7 @@ KJ_TEST("Server: drain gives up on waitUntil() work after the longest wait") {
   paf.fulfiller->fulfill();
   test.wait(4);
   KJ_EXPECT(!runTask.poll(test.ws));
-  KJ_EXPECT_LOG(WARNING, "canceled waitUntil() work that did not finish before shutdown");
+  KJ_EXPECT_LOG(WARNING, "gave up on waitUntil() work that did not finish before shutdown");
   test.wait(2);
   KJ_EXPECT(runTask.poll(test.ws));
   KJ_EXPECT(armed == 0);
@@ -4698,7 +4698,7 @@ KJ_TEST("Server: open requests use up the grace period of waitUntil() work") {
 
     paf.fulfiller->fulfill();
     test.wait(requestTime);
-    KJ_EXPECT_LOG(WARNING, "canceled waitUntil() work that did not finish before shutdown");
+    KJ_EXPECT_LOG(WARNING, "gave up on waitUntil() work that did not finish before shutdown");
     conn.send(" / HTTP/1.1\nHost: foo\n\n");
     auto subreq = test.receiveInternetSubrequest("subhost");
     // The request is only over once the response has been read.

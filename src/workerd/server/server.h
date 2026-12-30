@@ -83,9 +83,11 @@ class Server final: private kj::TaskSet::ErrorHandler, private ChannelTokenHandl
     // Counted from when `drainWhen` resolved. The wait ends by then, however long the open requests
     // took, so this must be shorter than the time after which the process is killed.
     kj::Duration gracePeriod;
-    // Called when the wait starts, with how long it may take. JavaScript that never yields keeps the
-    // event loop from noticing that the time is over, so this should set up something that ends the
-    // process a little later anyway, until the result is dropped.
+    // Called when the wait starts, with how long it may take. JavaScript that never yields, or a
+    // blocked write to a log, keeps the event loop from noticing that the time is over, so this
+    // should set up something that ends the process a little later anyway, until the result is
+    // dropped. That is when the wait is over. It covers neither the open requests before it nor the
+    // cleanup of containers after it.
     kj::Function<kj::Own<void>(kj::Duration)> armHardStop;
   };
   void setWaitUntilDrain(WaitUntilDrain options) {

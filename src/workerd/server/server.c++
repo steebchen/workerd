@@ -8278,15 +8278,15 @@ kj::Promise<void> Server::drainBackgroundTasks() {
 
   auto start = monotonicClock.now();
   auto deadline = kj::min(start + options.maxWait, drainStart + options.gracePeriod);
-  if (start < deadline) {
-    auto hardStop = options.armHardStop(deadline - start);
-    do {
-      co_await timer.afterDelay(kj::min(CHECK_INTERVAL, deadline - monotonicClock.now()));
-      if (!hasBackgroundTasks()) co_return;
-    } while (monotonicClock.now() < deadline);
+  // Stays armed until the warning below is written, which blocks if nothing reads stderr.
+  auto hardStop = options.armHardStop(kj::max(deadline - start, 0 * kj::SECONDS));
+  for (auto now = start; now < deadline; now = monotonicClock.now()) {
+    co_await timer.afterDelay(kj::min(CHECK_INTERVAL, deadline - now));
+    if (!hasBackgroundTasks()) co_return;
   }
 
-  KJ_LOG(WARNING, "canceled waitUntil() work that did not finish before shutdown",
+  // The work itself is not canceled here: it ends with the process, or when the Server is destroyed.
+  KJ_LOG(WARNING, "gave up on waitUntil() work that did not finish before shutdown",
       (monotonicClock.now() - start) / kj::MILLISECONDS);
 }
 
