@@ -283,6 +283,30 @@ after a collection still settle, and abandoned ones are collected) and the `aban
 tests with AddressSanitizer, some of them with a collection at every await, for pull requests that
 touch this code.
 
+### Time for `waitUntil()` work on shutdown
+
+After SIGTERM, upstream finishes the open requests and exits; `waitUntil()` work that is still
+running is lost. This build can wait for it:
+
+```sh
+workerd serve config.capnp --shutdown-wait-until-ms=30000 --shutdown-grace-period-ms=235000
+```
+
+- `--shutdown-wait-until-ms` is the longest wait after the last open request, at most 30000. It
+  covers every Worker, including dynamic ones that were dropped or loaded in the meantime, and work
+  that other work starts. The process exits as soon as none is left.
+- `--shutdown-grace-period-ms` counts from SIGTERM and includes the time the open requests took. Set
+  it at least one second below the time after which the supervisor kills the process: 240 seconds
+  leave 235000, Docker's default of 10 seconds leaves 9000 (with a wait of 8000).
+- Each flag needs the other. Without them nothing changes. Other builds of workerd reject them.
+- Work that is cut off is logged as a warning. If JavaScript blocks the event loop, the process
+  exits with status 1 half a second after the end of the wait.
+- Open requests are not limited: one that never ends still keeps the process until it is killed.
+- This is best effort. A crash, an out-of-memory kill, a lost node or slow work still loses it, so
+  whatever must not be lost, such as billing, has to be stored durably before the response.
+- Implementation: `Server::drainBackgroundTasks()` in `src/workerd/server/server.c++`. Tests:
+  `server-test.c++` and `ploy/shutdown-test/run.mjs`, which runs against a built binary.
+
 ## Releasing
 
 1. Rebase `ploy/main` onto the upstream release tag (`git rebase v1.YYYYMMDD.N`) and push it. The

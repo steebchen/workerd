@@ -72,6 +72,26 @@ class Server final: private kj::TaskSet::ErrorHandler, private ChannelTokenHandl
   void enableDebugPort(kj::String addr) {
     debugPortOverride = kj::mv(addr);
   }
+
+  // How long run() may go on, once `drainWhen` has resolved and the open requests have finished, so
+  // that waitUntil() work can finish too. Without this, that work is canceled right away.
+  struct WaitUntilDrain {
+    static constexpr kj::Duration MAX_WAIT = 30 * kj::SECONDS;
+
+    // The longest wait, counted from the end of the last open request.
+    kj::Duration maxWait;
+    // Counted from when `drainWhen` resolved. The wait ends by then, however long the open requests
+    // took, so this must be shorter than the time after which the process is killed.
+    kj::Duration gracePeriod;
+    // Called when the wait starts, with how long it may take. JavaScript that never yields keeps the
+    // event loop from noticing that the time is over, so this should set up something that ends the
+    // process a little later anyway, until the result is dropped.
+    kj::Function<kj::Own<void>(kj::Duration)> armHardStop;
+  };
+  void setWaitUntilDrain(WaitUntilDrain options) {
+    KJ_REQUIRE(options.maxWait <= WaitUntilDrain::MAX_WAIT, "waitUntil() drain is too long");
+    waitUntilDrain = kj::mv(options);
+  }
   void setPackageDiskCacheRoot(kj::Maybe<kj::Own<const kj::Directory>>&& dir) {
     pythonConfig.packageDiskCacheRoot = kj::mv(dir);
   }
@@ -196,6 +216,10 @@ class Server final: private kj::TaskSet::ErrorHandler, private ChannelTokenHandl
   kj::Maybe<kj::Own<kj::FdOutputStream>> controlOverride;
   kj::Maybe<kj::String> debugPortOverride;
 
+  kj::Maybe<WaitUntilDrain> waitUntilDrain;
+  // When `drainWhen` resolved.
+  kj::Maybe<kj::TimePoint> drainStarted;
+
   struct GlobalContext;
   // General context needed to construct workers. Initialized early in run().
   kj::Own<GlobalContext> globalContext;
@@ -252,6 +276,12 @@ class Server final: private kj::TaskSet::ErrorHandler, private ChannelTokenHandl
   // This causes them to disconnect any connections that do not have a
   // request in flight.
   kj::Promise<void> handleDrain(kj::Promise<void> drainWhen);
+
+  // Whether any Worker, dynamic ones included, still has waitUntil() work.
+  bool hasBackgroundTasks();
+
+  // Waits for waitUntil() work to finish, within the limits of `waitUntilDrain`.
+  kj::Promise<void> drainBackgroundTasks();
 
   kj::Own<kj::TlsContext> makeTlsContext(config::TlsOptions::Reader conf);
   kj::Promise<kj::Own<kj::NetworkAddress>> makeTlsNetworkAddress(config::TlsOptions::Reader conf,

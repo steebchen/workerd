@@ -4309,6 +4309,10 @@ class Server::WorkerService final: public Service,
     return waitUntilTasks.onEmpty();
   }
 
+  bool hasBackgroundTasks() {
+    return !waitUntilTasks.isEmpty();
+  }
+
  private:
   class EntrypointService;
 
@@ -5645,6 +5649,16 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     KJ_IF_SOME(entry, isolates.find(name)) {
       auto worker = entry.stub->getWorker().addRef();
       return dropFromCache(*worker);
+    }
+    return false;
+  }
+
+  // Whether any copy, including those no longer in the cache, still has waitUntil() work.
+  bool hasBackgroundTasks() {
+    for (auto& entry: liveWorkers) {
+      KJ_IF_SOME(service, entry.value->service) {
+        if (service->hasBackgroundTasks()) return true;
+      }
     }
     return false;
   }
@@ -8221,6 +8235,7 @@ kj::Promise<void> Server::listenDebugPort(kj::Own<kj::ConnectionReceiver> listen
 kj::Promise<void> Server::handleDrain(kj::Promise<void> drainWhen) {
   co_await drainWhen;
   TRACE_EVENT("workerd", "Server::handleDrain()");
+  drainStarted = monotonicClock.now();
   // Tell all HttpServers to drain. This causes them to disconnect any connections that don't
   // have a request in-flight.
   for (auto& httpServer: httpServers) {
@@ -8233,6 +8248,46 @@ kj::Promise<void> Server::handleDrain(kj::Promise<void> drainWhen) {
     // doc comment, we instead add the promise to `tasks` to be safe.
     tasks.add(httpServer.httpServer.drain());
   }
+}
+
+bool Server::hasBackgroundTasks() {
+  for (auto& service: services) {
+    KJ_IF_SOME(worker, kj::tryDowncast<WorkerService>(*service.value)) {
+      if (worker.hasBackgroundTasks()) return true;
+    }
+  }
+  for (auto& loader: workerLoaderNamespaces) {
+    if (loader.value->hasBackgroundTasks()) return true;
+  }
+  for (auto& loader: anonymousWorkerLoaderNamespaces) {
+    if (loader->hasBackgroundTasks()) return true;
+  }
+  return false;
+}
+
+kj::Promise<void> Server::drainBackgroundTasks() {
+  // The work of one Worker can start work in another, or load a new one, so there is no fixed set of
+  // promises to wait for. A Worker's task set also allows only one onEmpty() at a time, which the
+  // Worker Loader uses. So check all of them until none has work left: whatever is passed on to
+  // another Worker is added there before the caller's own work ends.
+  constexpr auto CHECK_INTERVAL = 10 * kj::MILLISECONDS;
+
+  if (waitUntilDrain == kj::none || drainStarted == kj::none || !hasBackgroundTasks()) co_return;
+  auto& options = KJ_ASSERT_NONNULL(waitUntilDrain);
+  auto drainStart = KJ_ASSERT_NONNULL(drainStarted);
+
+  auto start = monotonicClock.now();
+  auto deadline = kj::min(start + options.maxWait, drainStart + options.gracePeriod);
+  if (start < deadline) {
+    auto hardStop = options.armHardStop(deadline - start);
+    do {
+      co_await timer.afterDelay(kj::min(CHECK_INTERVAL, deadline - monotonicClock.now()));
+      if (!hasBackgroundTasks()) co_return;
+    } while (monotonicClock.now() < deadline);
+  }
+
+  KJ_LOG(WARNING, "canceled waitUntil() work that did not finish before shutdown",
+      (monotonicClock.now() - start) / kj::MILLISECONDS);
 }
 
 kj::Promise<void> Server::run(
@@ -8274,6 +8329,8 @@ kj::Promise<void> Server::run(
   auto ownHeaderTable = headerTableBuilder.build();
 
   co_await listenPromise.exclusiveJoin(kj::mv(fatalPromise));
+
+  co_await drainBackgroundTasks();
 
   // All incoming requests have drained. Stop container-enabled actors so they cannot race their
   // terminal Docker cleanup, then wait while their namespaces and Docker I/O remain available.

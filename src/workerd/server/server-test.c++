@@ -4596,6 +4596,129 @@ KJ_TEST("Server: drain incoming HTTP connections") {
   KJ_EXPECT(conn2.isEof());
 }
 
+// Answers right away, then waits for a subrequest in waitUntil().
+kj::String waitUntilWorker() {
+  return singleWorker(R"((
+    compatibilityDate = "2022-08-17",
+    modules = [
+      ( name = "main.js",
+        esModule =
+          `export default {
+          `  async fetch(request, env, ctx) {
+          `    ctx.waitUntil(fetch("http://subhost/first").then(async response => {
+          `      await response.text();
+          `      ctx.waitUntil(fetch("http://subhost/nested"));
+          `    }));
+          `    return new Response("hello");
+          `  }
+          `}
+      )
+    ]
+  ))"_kj);
+}
+
+Server::WaitUntilDrain testWaitUntilDrain(uint maxWait, uint gracePeriod, uint& armed) {
+  return {
+    .maxWait = maxWait * kj::SECONDS,
+    .gracePeriod = gracePeriod * kj::SECONDS,
+    .armHardStop = [&armed](kj::Duration) -> kj::Own<void> {
+    ++armed;
+    return kj::heap(kj::defer([&armed]() { --armed; }));
+  },
+  };
+}
+
+KJ_TEST("Server: waitUntil() work is canceled on drain by default") {
+  TestServer test(waitUntilWorker());
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  test.start(kj::mv(paf.promise));
+  test.connect("test-addr").httpGet200("/", "hello");
+  auto subreq = test.receiveInternetSubrequest("subhost");
+
+  paf.fulfiller->fulfill();
+  KJ_EXPECT(KJ_ASSERT_NONNULL(test.runTask).poll(test.ws));
+}
+
+KJ_TEST("Server: drain waits for waitUntil() work, nested work included") {
+  TestServer test(waitUntilWorker());
+  uint armed = 0;
+  test.server.setWaitUntilDrain(testWaitUntilDrain(10, 20, armed));
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  test.start(kj::mv(paf.promise));
+  test.connect("test-addr").httpGet200("/", "hello");
+  auto& runTask = KJ_ASSERT_NONNULL(test.runTask);
+
+  auto subreq = test.receiveInternetSubrequest("subhost");
+  subreq.recv("GET /first HTTP/1.1\nHost: subhost\n\n");
+  paf.fulfiller->fulfill();
+  test.wait(3);
+  KJ_EXPECT(!runTask.poll(test.ws));
+  KJ_EXPECT(armed == 1);
+  subreq.send("HTTP/1.1 200 OK\nContent-Length: 2\nConnection: close\n\nok");
+
+  auto nested = test.receiveInternetSubrequest("subhost");
+  nested.recv("GET /nested HTTP/1.1\nHost: subhost\n\n");
+  test.wait(3);
+  KJ_EXPECT(!runTask.poll(test.ws));
+  nested.send("HTTP/1.1 200 OK\nContent-Length: 2\n\nok");
+  test.wait(1);
+  KJ_EXPECT(runTask.poll(test.ws));
+  KJ_EXPECT(armed == 0);
+}
+
+KJ_TEST("Server: drain gives up on waitUntil() work after the longest wait") {
+  TestServer test(waitUntilWorker());
+  uint armed = 0;
+  test.server.setWaitUntilDrain(testWaitUntilDrain(5, 20, armed));
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  test.start(kj::mv(paf.promise));
+  test.connect("test-addr").httpGet200("/", "hello");
+  auto subreq = test.receiveInternetSubrequest("subhost");
+  auto& runTask = KJ_ASSERT_NONNULL(test.runTask);
+
+  paf.fulfiller->fulfill();
+  test.wait(4);
+  KJ_EXPECT(!runTask.poll(test.ws));
+  KJ_EXPECT_LOG(WARNING, "canceled waitUntil() work that did not finish before shutdown");
+  test.wait(2);
+  KJ_EXPECT(runTask.poll(test.ws));
+  KJ_EXPECT(armed == 0);
+}
+
+KJ_TEST("Server: open requests use up the grace period of waitUntil() work") {
+  for (uint requestTime: {3u, 6u}) {
+    TestServer test(waitUntilWorker());
+    uint armed = 0;
+    test.server.setWaitUntilDrain(testWaitUntilDrain(10, 5, armed));
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    test.start(kj::mv(paf.promise));
+    auto conn = test.connect("test-addr");
+    conn.send("GET");
+    auto& runTask = KJ_ASSERT_NONNULL(test.runTask);
+
+    paf.fulfiller->fulfill();
+    test.wait(requestTime);
+    KJ_EXPECT_LOG(WARNING, "canceled waitUntil() work that did not finish before shutdown");
+    conn.send(" / HTTP/1.1\nHost: foo\n\n");
+    auto subreq = test.receiveInternetSubrequest("subhost");
+    // The request is only over once the response has been read.
+    conn.recv(R"(
+      HTTP/1.1 200 OK
+      Connection: close
+      Content-Length: 5
+      Content-Type: text/plain;charset=UTF-8
+
+      hello)"_blockquote);
+    if (requestTime < 5) {
+      test.wait(1);
+      KJ_EXPECT(!runTask.poll(test.ws));
+      test.wait(2);
+    }
+    KJ_EXPECT(runTask.poll(test.ws));
+    KJ_EXPECT(armed == 0);
+  }
+}
+
 // =======================================================================================
 // Test alternate service types
 //
