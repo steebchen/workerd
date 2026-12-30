@@ -1,9 +1,10 @@
 // Usage: node run.mjs <workerd binary> [--baseline] [--repeat=N] [--json=<file>]
 //
 // Sends SIGTERM to a real workerd process with waitUntil() work left and checks what still finishes
-// and when the process ends. `--baseline` is for a binary without --shutdown-wait-until-ms: it runs
-// the same cases without the flags and only reports. `--latency-only` skips the shutdown cases,
-// `--only=<text>` runs just those with that text in their name, without the latency.
+// and when the process ends. `--baseline` runs the same cases without the flags, also with a binary
+// that does not have them, and checks that the process does not wait for the work.
+// `--latency-only` skips the shutdown cases, `--only=<text>` runs just those with that text in their
+// name, without the latency.
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
@@ -341,7 +342,18 @@ for (const test of selected) {
       responseOk: (await response).ok,
     };
     runs.push(run);
-    if (baseline) continue;
+    if (baseline) {
+      // Only a request that never ends keeps the process.
+      const killed = test.open === true && test.signal !== undefined;
+      if (
+        run.done > 0 ||
+        run.warned ||
+        killed !== (signal !== null) ||
+        code > 0
+      )
+        failures.push(`${test.name}: ${JSON.stringify(run)}`);
+      continue;
+    }
 
     const problems = [];
     if (run.exitMs < test.exit[0] || run.exitMs > test.exit[1])

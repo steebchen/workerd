@@ -315,7 +315,8 @@ workerd serve config.capnp --shutdown-wait-until-ms=30000 --shutdown-grace-perio
 - This is best effort. A crash, an out-of-memory kill, a lost node or slow work still loses it, so
   whatever must not be lost, such as billing, has to be stored durably before the response.
 - Implementation: `Server::drainBackgroundTasks()` in `src/workerd/server/server.c++`. Tests:
-  `server-test.c++` and `ploy/shutdown-test/run.mjs`, which runs against a built binary.
+  `server-test.c++` and `ploy/shutdown-test/run.mjs`, which the release workflow runs against the built
+  binary, with and without the flags.
 
 ## Releasing
 
