@@ -248,7 +248,8 @@ try {
   const [small, large] = await Promise.all([
     scenario(8103, {
       settings: `${target(160)}, ${report}, workerMemoryBudgetBytes = ${200 * MIB}`,
-      path: '/objects/1000000',
+      // The limit counts garbage too, and filling the heap leaves some.
+      path: '/objects/500000',
       duration: REPORT_MS,
       until: WOULD_DROP,
     }),
