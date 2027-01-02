@@ -73,6 +73,8 @@ jobs:
             --build_tests_only=false --test_output=errors \
             --test_size_filters=small,medium,large,enormous \
             //src/workerd/server:workerd \
+            //src/workerd/server:server-test@ \
+            //src/workerd/server:workerd-cli_test \
             //src/workerd/api/node/tests:als-gc-test@ \
             //src/workerd/api/node/tests:als-values-gc-test@ \
             //src/workerd/jsg:async-context-test@ \
@@ -114,6 +116,11 @@ jobs:
         run: ./ploy/smoke-test/memory.sh /tmp/workerd
       - name: Smoke test (dropped Workers)
         run: ./ploy/smoke-test/drop.sh /tmp/workerd
+      - name: Shutdown test
+        run: |
+          node ploy/shutdown-test/run.mjs /tmp/workerd
+          echo "== without the flags"
+          node ploy/shutdown-test/run.mjs /tmp/workerd --baseline --repeat=1
       - name: Request time compared to the latest release
         if: github.event_name == 'pull_request'
         env:

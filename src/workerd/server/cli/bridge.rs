@@ -70,6 +70,8 @@ pub mod ffi {
         socket_fd_overrides: Vec<SocketFd>,
         control_fd: KjMaybe<u32>,
         debug_port: KjMaybe<String>,
+        shutdown_wait_until_ms: KjMaybe<u32>,
+        shutdown_grace_period_ms: KjMaybe<u32>,
     }
 
     struct TestOptions {

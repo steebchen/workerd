@@ -32,6 +32,9 @@
 
 #include <kj/win32-api-version.h>
 #include <kj/windows-sanity.h>
+#else
+#include <sys/time.h>
+#include <unistd.h>
 #endif
 
 #include <workerd/util/use-perfetto-categories.h>
@@ -101,6 +104,40 @@ constexpr capnp::ReaderOptions CONFIG_READER_OPTIONS = {
 };
 
 // =======================================================================================
+
+#if !_WIN32
+// Status of a process that hardStop() ended, the same as timeout(1) uses.
+constexpr int HARD_STOP_STATUS = 124;
+
+// Only the status tells that this happened. A message could block for ever if nothing reads stderr,
+// which may be the very reason why the process is stuck.
+void hardStop(int) {
+  _exit(HARD_STOP_STATUS);
+}
+
+// Exits the process if the result still exists a little after `limit`, even if JavaScript never
+// yields to the event loop or a write to a log blocks it.
+kj::Own<void> armHardStop(kj::Duration limit) {
+  constexpr auto MARGIN = 500 * kj::MILLISECONDS;
+
+  struct sigaction action {};
+  action.sa_handler = &hardStop;
+  KJ_SYSCALL(sigaction(SIGALRM, &action, nullptr));
+
+  auto micros = (limit + MARGIN) / kj::MICROSECONDS;
+  struct itimerval timer {};
+  timer.it_value.tv_sec = micros / 1'000'000;
+  timer.it_value.tv_usec = micros % 1'000'000;
+  KJ_SYSCALL(setitimer(ITIMER_REAL, &timer, nullptr));
+
+  return kj::heap(kj::defer([]() {
+    struct itimerval off {};
+    KJ_SYSCALL(setitimer(ITIMER_REAL, &off, nullptr));
+  }));
+}
+
+// =======================================================================================
+#endif
 
 class CliMain {
  public:
@@ -202,6 +239,15 @@ class CliMain {
     KJ_IF_SOME(addr, options.debug_port) {
       server->enableDebugPort(kj::str(addr));
     }
+#if !_WIN32
+    KJ_IF_SOME(maxWait, options.shutdown_wait_until_ms) {
+      server->setWaitUntilDrain({
+        .maxWait = maxWait * kj::MILLISECONDS,
+        .gracePeriod = KJ_REQUIRE_NONNULL(options.shutdown_grace_period_ms) * kj::MILLISECONDS,
+        .armHardStop = armHardStop,
+      });
+    }
+#endif
   }
 
   void serve() {

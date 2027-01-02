@@ -60,6 +60,8 @@ fn serve_options() {
         "--socket-addr",
         "http=*:8080",
         "--control-fd=3",
+        "--shutdown-wait-until-ms=30000",
+        "--shutdown-grace-period-ms=35000",
         "--inspector-addr=127.0.0.1:9229",
         "--inspector-addr=127.0.0.1:9230",
     ])
@@ -79,6 +81,8 @@ fn serve_options() {
         Some("127.0.0.1:9230")
     );
     assert_eq!(serve.control_fd, Some(3));
+    assert_eq!(serve.shutdown_wait_until_ms, Some(30_000));
+    assert_eq!(serve.shutdown_grace_period_ms, Some(35_000));
     assert_eq!(
         serve.socket_addr_overrides,
         [Override {
@@ -133,6 +137,20 @@ fn bad_values_are_usage_errors() {
         &["serve", "c.capnp", "--socket-addr=noequals"][..],
         &["serve", "c.capnp", "--socket-fd=http=abc"],
         &["serve", "c.capnp", "--control-fd=-1"],
+        &["serve", "c.capnp", "--shutdown-wait-until-ms=1000"],
+        &["serve", "c.capnp", "--shutdown-grace-period-ms=1000"],
+        &[
+            "serve",
+            "c.capnp",
+            "--shutdown-wait-until-ms=30001",
+            "--shutdown-grace-period-ms=60000",
+        ],
+        &[
+            "serve",
+            "c.capnp",
+            "--shutdown-wait-until-ms=0",
+            "--shutdown-grace-period-ms=60000",
+        ],
         &["serve"],
         &["test", "c.capnp", "a", "b"],
         &["unknown"],

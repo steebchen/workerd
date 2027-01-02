@@ -278,6 +278,21 @@ pub struct ServeArgs {
     /// development only.
     #[arg(long, value_name = "addr")]
     pub debug_port: Option<String>,
+
+    /// After SIGTERM, once all open requests have finished, wait up to <ms> (at most 30000) for
+    /// waitUntil() work before exiting. By default it is canceled right away. If the event loop is
+    /// blocked, the process exits with status 124 half a second after the wait. Needs
+    /// --shutdown-grace-period-ms.
+    #[arg(long, value_name = "ms", requires = "shutdown_grace_period_ms",
+        value_parser = clap::value_parser!(u32).range(1..=30_000))]
+    pub shutdown_wait_until_ms: Option<u32>,
+
+    /// Time from SIGTERM by which --shutdown-wait-until-ms gives up, however long the open requests
+    /// took. It limits only that wait, not the open requests or the cleanup of containers. Set it at
+    /// least one second below the time between SIGTERM and SIGKILL.
+    #[arg(long, value_name = "ms", requires = "shutdown_wait_until_ms",
+        value_parser = clap::value_parser!(u32).range(1..))]
+    pub shutdown_grace_period_ms: Option<u32>,
 }
 
 #[derive(Args, Debug, Default)]

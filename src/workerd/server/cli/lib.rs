@@ -440,6 +440,8 @@ fn serve_options<T: CommandFactory>(
         socket_fd_overrides,
         control_fd: serve.control_fd.into(),
         debug_port: serve.debug_port.into(),
+        shutdown_wait_until_ms: serve.shutdown_wait_until_ms.into(),
+        shutdown_grace_period_ms: serve.shutdown_grace_period_ms.into(),
     };
     (options, inherited)
 }
