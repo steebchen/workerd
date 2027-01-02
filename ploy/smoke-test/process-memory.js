@@ -28,6 +28,10 @@ export default {
       retained.push(unread);
       ctx.waitUntil(scheduler.wait(600000));
     }
+    if (url.pathname === "/buffers") {
+      // 200 MiB that V8 is told about.
+      for (let i = 0; i < 20; i++) retained.push(new Uint8Array(10485760).fill(1));
+    }
     if (url.pathname === "/heap") {
       for (let i = 0; i < 300; i++) retained.push(new Array(131072).fill(1.5));
     }

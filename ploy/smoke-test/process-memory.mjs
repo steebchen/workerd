@@ -1,5 +1,5 @@
-// Checks processMemoryTargetBytes and reportNativeMemory from the outside, with six processes side
-// by side:
+// Checks processMemoryTargetBytes and reportNativeMemory from the outside, with seven processes
+// side by side:
 //
 // - freed: a tenant with much native memory is unloaded. The process shrinks again.
 // - off: the same without a target, to show that it would not shrink by itself.
@@ -7,6 +7,8 @@
 //   logged, and no tenant is unloaded.
 // - counted: a tenant holds as much on its heap, which is counted. Nothing is logged.
 // - objects, tee: like held, with the estimate switched on. The tenant is named, and only it.
+// - enforced: like objects, but once it is named the tenant goes above its budget by what is
+//   counted. The estimate has just collected its garbage, which must not delay the unloading.
 //
 // Usage: node process-memory.mjs <workerd binary>
 import { spawn } from 'node:child_process';
@@ -33,7 +35,12 @@ const RELEASE_MS = 400_000;
 const PINGS_PER_SECOND = 2;
 // Handing memory back stops every request meanwhile. Far more than it takes, as CI machines stall.
 const LONGEST_PAUSE_MS = 100;
+// Above the budget in two checks 5 seconds apart, then unloaded. If the estimate's collection
+// counted as one of the budget's own, which are a minute apart, it would take about 50 seconds.
+const LATEST_DROP_MS = 30_000;
+const GIVE_UP_MS = 90_000;
 const PORTION = 'handed freed memory back to the system';
+const DROPPED = 'dropped dynamic Worker';
 const WOULD_DROP = 'would drop dynamic Worker';
 const LINE = 'process memory is high and not accounted for';
 
@@ -50,7 +57,7 @@ function check(what, ok, detail) {
   if (!ok) failed = true;
 }
 
-async function scenario(port, { settings, path, duration }) {
+async function scenario(port, { settings, path, duration, grow }) {
   const file = join(dir, `${port}.capnp`);
   writeFileSync(
     file,
@@ -99,8 +106,21 @@ const config :Workerd.Config = (
     let requests = 1;
     let answers = '';
     let longestMs = 0;
+    let grownAt;
+    let droppedAfterMs = Infinity;
     const end = performance.now() + duration;
     while (performance.now() < end) {
+      if (grownAt !== undefined) {
+        const passed = performance.now() - grownAt;
+        if (log.includes(DROPPED)) {
+          droppedAfterMs = passed;
+          break;
+        }
+        if (passed > GIVE_UP_MS) break;
+      } else if (grow && log.includes(WOULD_DROP)) {
+        grownAt = performance.now();
+        await get(`${grow}?name=tenant`);
+      }
       const begin = performance.now();
       answers = await get('/?name=neighbour');
       longestMs = Math.max(longestMs, performance.now() - begin);
@@ -122,7 +142,8 @@ const config :Workerd.Config = (
       summaries: log
         .split('\n')
         .filter((line) => line.includes('estimated the native memory')),
-      dropped: log.split('dropped dynamic Worker').length - 1,
+      dropped: log.split(DROPPED).length - 1,
+      droppedAfterMs,
       keptState: answers === `requests=${requests}`,
       loads: await get('/loads?name=tenant'),
       neighbourLoads: await get('/loads?name=neighbour'),
@@ -139,34 +160,46 @@ const budget = `workerMemoryBudgetBytes = ${32 * MIB}`;
 const enough = `workerMemoryBudgetBytes = ${160 * MIB}`;
 const report = 'reportNativeMemory = true';
 try {
-  const [freed, off, held, counted, objects, tee] = await Promise.all([
-    scenario(8094, {
-      settings: `${budget}, ${target(140)}`,
-      path: '/native',
-      duration: RELEASE_MS,
-    }),
-    scenario(8095, { settings: budget, path: '/native', duration: RELEASE_MS }),
-    scenario(8096, {
-      settings: target(160),
-      path: '/native',
-      duration: REPORT_MS,
-    }),
-    scenario(8097, {
-      settings: `${target(200)}, ${report}, workerMemoryBudgetBytes = ${500 * MIB}`,
-      path: '/heap',
-      duration: REPORT_MS,
-    }),
-    scenario(8098, {
-      settings: `${target(160)}, ${report}, ${enough}`,
-      path: '/native',
-      duration: ESTIMATE_MS,
-    }),
-    scenario(8099, {
-      settings: `${target(160)}, ${report}, ${enough}`,
-      path: '/tee',
-      duration: ESTIMATE_MS,
-    }),
-  ]);
+  const [freed, off, held, counted, objects, tee, enforced] = await Promise.all(
+    [
+      scenario(8094, {
+        settings: `${budget}, ${target(140)}`,
+        path: '/native',
+        duration: RELEASE_MS,
+      }),
+      scenario(8095, {
+        settings: budget,
+        path: '/native',
+        duration: RELEASE_MS,
+      }),
+      scenario(8096, {
+        settings: target(160),
+        path: '/native',
+        duration: REPORT_MS,
+      }),
+      scenario(8097, {
+        settings: `${target(200)}, ${report}, workerMemoryBudgetBytes = ${500 * MIB}`,
+        path: '/heap',
+        duration: REPORT_MS,
+      }),
+      scenario(8098, {
+        settings: `${target(160)}, ${report}, ${enough}`,
+        path: '/native',
+        duration: ESTIMATE_MS,
+      }),
+      scenario(8099, {
+        settings: `${target(160)}, ${report}, ${enough}`,
+        path: '/tee',
+        duration: ESTIMATE_MS,
+      }),
+      scenario(8100, {
+        settings: `${target(160)}, ${report}, ${enough}`,
+        path: '/native',
+        duration: ESTIMATE_MS,
+        grow: '/buffers',
+      }),
+    ]
+  );
   for (const [name, r] of Object.entries({
     freed,
     off,
@@ -174,6 +207,7 @@ try {
     counted,
     objects,
     tee,
+    enforced,
   })) {
     console.log(
       `     ${name.padEnd(8)} process ${r.start.toFixed(0)} MiB at the start, ${r.peak.toFixed(0)} with the tenant, ` +
@@ -274,6 +308,11 @@ try {
     const warnings = r.summaries.filter((l) => l.includes('warning:')).length;
     check(`only one is a warning (${name})`, warnings === 1, warnings);
   }
+  check(
+    'the estimate does not delay the budget',
+    enforced.dropped === 1 && enforced.droppedAfterMs < LATEST_DROP_MS,
+    `unloaded after ${(enforced.droppedAfterMs / 1000).toFixed(1)} s`
+  );
   for (const [name, r] of Object.entries({ held, counted, objects, tee }))
     check(
       `nobody is unloaded (${name})`,
