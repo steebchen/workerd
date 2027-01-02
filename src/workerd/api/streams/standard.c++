@@ -3585,7 +3585,13 @@ class ReaderRef final: public kj::PtrTarget {
 //
 // Cancellation here is best-effort cleanup. It rejects if the source errored the stream before
 // the drop, and that must not surface as a failed waitUntil task.
+//
+// The cancel algorithm may never settle, and the limit enforcer may not limit waitUntil tasks, as
+// in workerd itself. The time limit here keeps such a source from holding on to the request, and
+// with it the stream and any timers and I/O, forever.
 void cancelSourceOfDroppedPump(IoContext::WeakRef& contextWeakRef, PumpReader reader) {
+  constexpr auto kCancelTimeout = 30 * kj::SECONDS;
+
   if (!reader->isAttached()) return;
   contextWeakRef.runIfAlive([&](IoContext& context) {
     if (!context.hasCurrentIncomingRequest()) return;
@@ -3594,7 +3600,9 @@ void cancelSourceOfDroppedPump(IoContext::WeakRef& contextWeakRef, PumpReader re
             .run([reader = kj::mv(reader)](jsg::Lock& js) mutable -> kj::Promise<void> {
       auto& ioContext = IoContext::current();
       return ioContext.awaitJs(js, reader->cancel(js, kj::none)).attach(kj::mv(reader));
-    }).catch_([](kj::Exception&&) {}));
+    })
+            .exclusiveJoin(context.afterLimitTimeout(kCancelTimeout))
+            .catch_([](kj::Exception&&) {}));
   });
 }
 
