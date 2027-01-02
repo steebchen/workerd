@@ -2684,9 +2684,14 @@ KJ_TEST("ReadableStream pumpTo cancels the source when the pump is dropped mid-s
   auto firstWrite = kj::newPromiseAndFulfiller<void>();
   kj::Maybe<jsg::Ref<ReadableStreamDefaultController>> streamController;
   kj::Maybe<kj::Promise<DeferredProxy<void>>> pump;
+  kj::Own<void> pendingEvent;
 
   auto request = fixture->newIncomingRequest();
   fixture->enterContext(*request, [&](const TestFixture::Environment& env) {
+    // Stands for the I/O a real source waits on. Without any, the IoContext would abort the request
+    // as hung once the event loop is idle.
+    pendingEvent = env.context.registerPendingEvent();
+
     auto& js = env.js;
     auto stream = ReadableStream::constructor(js,
         UnderlyingSource{
