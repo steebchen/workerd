@@ -647,6 +647,14 @@ kj_test(
 )
 
 kj_test(
+    src = "streams/draining-reader-lock-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
     src = "streams/internal-test.c++",
     deps = [
         "//src/workerd/io",

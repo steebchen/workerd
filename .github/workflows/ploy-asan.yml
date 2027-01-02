@@ -52,6 +52,8 @@ jobs:
             //src/workerd/jsg:memory-test@ \
             //src/workerd/jsg:tracing-test@ \
             //src/workerd/api:streams/draining-read-uaf-test@ \
+            //src/workerd/api:streams/draining-reader-lock-test@ \
+            //src/workerd/server:server-test@ \
             //src/workerd/api:streams/pendingabort-gc-uaf-test@ \
             //src/workerd/api:streams/queue-test@ \
             //src/workerd/api:streams/standard-test@ \
