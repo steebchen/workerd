@@ -5707,7 +5707,8 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   static constexpr kj::Duration NATIVE_MEMORY_CHECK_TIME = 5 * kj::MILLISECONDS;
   static constexpr kj::Duration NATIVE_MEMORY_INTERVAL = 5 * kj::MINUTES;
   // A copy with a larger heap is not garbage collected for its estimate, as every Worker of the
-  // process waits for that: about 120 ms below this size, and half a second at 420 MiB.
+  // process waits for that: about 120 ms below this size, and half a second at 420 MiB. Garbage
+  // counts, as nobody knows before the collection how much of the heap is in use.
   static constexpr size_t NATIVE_MEMORY_MAX_COLLECTED_HEAP = 128 * 1024 * 1024;
 
   class WorkerStubImpl;
