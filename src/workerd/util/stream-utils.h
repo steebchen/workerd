@@ -1,6 +1,9 @@
 #pragma once
 
 #include <kj/async-io.h>
+#include <kj/refcount.h>
+
+#include <atomic>
 
 namespace workerd {
 
@@ -45,5 +48,28 @@ class EndableAsyncOutputStream: public kj::AsyncOutputStream {
 
 kj::Own<NeuterableInputStream> newNeuterableInputStream(kj::AsyncInputStream&);
 kj::Rc<NeuterableIoStream> newNeuterableIoStream(kj::AsyncIoStream&);
+
+// How many bytes the branches of tees hold because they have not been read yet. Each branch has a
+// copy of its own.
+class TeeBufferCount final: public kj::AtomicRefcounted {
+ public:
+  uint64_t get() const {
+    return bytes.load(std::memory_order_relaxed);
+  }
+  void add(uint64_t amount) const {
+    bytes.fetch_add(amount, std::memory_order_relaxed);
+  }
+  void subtract(uint64_t amount) const {
+    bytes.fetch_sub(amount, std::memory_order_relaxed);
+  }
+
+ private:
+  mutable std::atomic<uint64_t> bytes = 0;
+};
+
+// Like kj::newTee(), but adds what the branches buffer to `count`. Nothing is counted if `input` can
+// be teed without buffering.
+kj::Tee newCountedTee(
+    kj::Own<kj::AsyncInputStream> input, uint64_t limit, kj::Arc<const TeeBufferCount> count);
 
 }  // namespace workerd

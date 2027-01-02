@@ -547,6 +547,36 @@ struct Worker {
         # unlimited. Must not be lower than `workerMemoryBudgetBytes`.
         #
         # Bindings which specify the same `id` must also specify the same value.
+
+        processMemoryTargetBytes @32 :UInt64;
+        # Optional target for the memory of the whole process, heaps and native allocations together.
+        # While the process is above it, native memory that was freed but kept for later goes back to
+        # the operating system, in small portions every few seconds. If the process stays above it
+        # and much of its memory is in no Worker's account, a warning with the sizes is logged, at
+        # most once per hour. No Worker is unloaded or stopped because of it. Zero (the default)
+        # means no target.
+        #
+        # Set this on one loader only, as it is about the process. Only has an effect on Linux.
+        #
+        # Bindings which specify the same `id` must also specify the same value.
+
+        reportNativeMemory @33 :Bool = false;
+        # Whether to estimate the native memory of each Worker loaded by this loader while the process
+        # is above `processMemoryTargetBytes` and much of its memory is in no Worker's account. A
+        # warning is logged for each Worker that would be above `workerMemoryBudgetBytes` with that
+        # memory added. This is for comparing the estimate with reality: no Worker is unloaded or
+        # stopped because of it, and it counts towards no limit. Has no effect without those two.
+        #
+        # Bindings which specify the same `id` must also specify the same value.
+
+        workerMemoryReportSeconds @34 :UInt32;
+        # How often to log one line with the memory of each loaded Worker above 50 MB, the sum of the
+        # others and the memory of the process, once the loader has been used. This only writes down
+        # sizes that the loader knows already. Zero (the default) means never.
+        #
+        # Set this on one loader only, as the memory of the process includes all of them.
+        #
+        # Bindings which specify the same `id` must also specify the same value.
       }
 
       workerdDebugPort @28 :Void;

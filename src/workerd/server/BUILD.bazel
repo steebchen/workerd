@@ -336,13 +336,19 @@ wd_cc_library(
     srcs = [
         "cpu-limit-enforcer.c++",
         "isolate-memory-limit.c++",
+        "process-memory.c++",
         "server.c++",
     ],
     hdrs = [
         "cpu-limit-enforcer.h",
         "isolate-memory-limit.h",
+        "process-memory.h",
         "server.h",
     ],
+    local_defines = select({
+        ":really_use_tcmalloc": ["WD_USE_TCMALLOC"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":actor-id-impl",
         ":alarm-scheduler",
@@ -370,7 +376,11 @@ wd_cc_library(
         "@capnp-cpp//src/kj:kj-async-io",
         "@capnp-cpp//src/kj/compat:kj-gzip",
         "@capnp-cpp//src/kj/compat:kj-tls",
-    ],
+    ] + select({
+        # Only to talk to the allocator; the binary chooses it with `malloc`.
+        ":really_use_tcmalloc": ["@tcmalloc//tcmalloc:malloc_extension"],
+        "//conditions:default": [],
+    }),
 )
 
 wd_capnp_library(src = "docker-api.capnp")

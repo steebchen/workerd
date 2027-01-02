@@ -15,6 +15,7 @@
 #include <kj/common.h>
 #include <kj/debug.h>
 #include <kj/exception.h>
+#include <kj/function.h>
 #include <kj/hash.h>
 #include <kj/map.h>
 #include <kj/refcount.h>
@@ -324,14 +325,34 @@ class MemoryTracker final {
     return isolate_;
   }
 
+  // Visits a single native object and adds up what it holds, without a heap snapshot. Skips what
+  // is accounted for elsewhere: objects that JavaScript has a wrapper for, as each of them is
+  // visited by itself, and the backing stores of buffers, which V8 knows about. Call this under the
+  // isolate lock.
+  template <MemoryRetainer T>
+  static size_t measureSingleObject(v8::Isolate* isolate, const T& object);
+
   KJ_DISALLOW_COPY_AND_MOVE(MemoryTracker);
 
  private:
+  class SizeGraph;
+  // Enough for any ordinary object, and few enough for a short visit of one that refers to a lot.
+  static constexpr size_t MAX_NODES_OF_SINGLE_OBJECT = 10'000;
+
   v8::Isolate* isolate_;
   v8::EmbedderGraph* graph_;
   std::stack<MemoryRetainerNode*> nodeStack_;
   kj::HashMap<const void*, MemoryRetainerNode*> seen_;
+  // Set while a single object is visited.
+  kj::Maybe<size_t> remainingNodes_;
   KJ_DISALLOW_AS_COROUTINE_PARAM;
+
+  KJ_NOINLINE static size_t runMeasurement(
+      v8::Isolate* isolate, kj::FunctionParam<void(MemoryTracker&)> visit);
+
+  // Whether to leave out an object that the visited one refers to.
+  template <MemoryRetainer T>
+  inline bool isBeyondSingleObject(const T* retainer);
 
   explicit MemoryTracker(v8::Isolate* isolate, v8::EmbedderGraph* graph);
 
@@ -591,10 +612,30 @@ void MemoryTracker::track(const T* retainer, kj::Maybe<kj::StringPtr> edgeName) 
     addEdge(found, edgeName.orDefault(nullptr));
     return;
   }
+  if (isBeyondSingleObject(retainer)) return;
 
   pushNode(retainer, edgeName);
   retainer->jsgGetMemoryInfo(*this);
   nodeStack_.pop();
+}
+
+template <MemoryRetainer T>
+bool MemoryTracker::isBeyondSingleObject(const T* retainer) {
+  KJ_IF_SOME(remaining, remainingNodes_) {
+    if (remaining == 0) return true;
+    --remaining;
+    if constexpr (MemoryRetainerObject<T>) {
+      if (!nodeStack_.empty()) {
+        return !const_cast<T*>(retainer)->jsgGetMemoryInfoWrapperObject(isolate_).IsEmpty();
+      }
+    }
+  }
+  return false;
+}
+
+template <MemoryRetainer T>
+size_t MemoryTracker::measureSingleObject(v8::Isolate* isolate, const T& object) {
+  return runMeasurement(isolate, [&](MemoryTracker& tracker) { tracker.track(&object); });
 }
 
 template <MemoryRetainer T>

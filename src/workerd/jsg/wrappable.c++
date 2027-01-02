@@ -41,6 +41,7 @@ void HeapTracer::clearWrappers() {
   inCppgcShimDestructor = true;
   KJ_DEFER(inCppgcShimDestructor = false);
 
+  nativeMemoryWalk = kj::none;
   while (!wrappers.empty()) {
     // Don't freelist the shim because we're shutting down anyway.
     auto& wrappable = wrappers.front();
@@ -65,6 +66,7 @@ void HeapTracer::clearWrappers() {
 
 void HeapTracer::destroyLiveWrappableInstances() {
   v8::HandleScope scope(isolate);
+  nativeMemoryWalk = kj::none;
   while (!wrappers.empty()) {
     auto& wrappable = wrappers.front();
     // Empty Local if the wrapper is already detached.
@@ -330,6 +332,73 @@ void HeapTracer::jsgGetMemoryInfo(jsg::MemoryTracker& tracker) const {
     tracker.trackField("wrapper", wrapper);
   }
   // TODO(soon): Track the other fields here?
+}
+
+size_t NativeMemorySample::estimate() const {
+  if (sampled < 2) return sampledBytes;
+  auto scale = static_cast<double>(objects) / static_cast<double>(sampled);
+  return largestSample + static_cast<size_t>((sampledBytes - largestSample) * scale);
+}
+
+size_t HeapTracer::randomDistance(size_t stride) {
+  return std::uniform_int_distribution<size_t>(1, stride * 2 - 1)(random);
+}
+
+void HeapTracer::stepOver(Wrappable& wrappable) {
+  KJ_IF_SOME(walk, nativeMemoryWalk) {
+    if (walk.next == wrappers.end()) return;
+    // The iterator also remembers the object after the next one.
+    auto following = walk.next;
+    ++following;
+    if (&*walk.next == &wrappable) {
+      walk.next = following;
+    } else if (following != wrappers.end() && &*following == &wrappable) {
+      walk.next = ++following;
+    }
+  }
+}
+
+kj::Maybe<NativeMemorySample> HeapTracer::sampleNativeMemory(
+    kj::TimePoint deadline, size_t sampleSize) {
+  // Reading the clock costs as much as walking past a few objects.
+  static constexpr size_t OBJECTS_PER_CLOCK_CHECK = 256;
+
+  if (nativeMemoryWalk == kj::none) {
+    auto stride = kj::max(wrappers.size() / sampleSize, size_t(1));
+    nativeMemoryWalk = NativeMemoryWalk{
+      .next = wrappers.begin(),
+      .remaining = wrappers.size(),
+      .stride = stride,
+      .untilSample = randomDistance(stride),
+    };
+  }
+  auto& walk = KJ_ASSERT_NONNULL(nativeMemoryWalk);
+  auto& clock = kj::systemPreciseMonotonicClock();
+
+  while (walk.remaining > 0 && walk.next != wrappers.end()) {
+    auto& wrappable = *walk.next;
+    ++walk.next;
+    --walk.remaining;
+    // Garbage that V8 has not finalized yet, so its handles must not be touched.
+    if (wrappable.isCondemned()) continue;
+    ++walk.result.objects;
+
+    bool sample = --walk.untilSample == 0;
+    if (sample) {
+      walk.untilSample = randomDistance(walk.stride);
+      auto size = MemoryTracker::measureSingleObject(isolate, wrappable);
+      ++walk.result.sampled;
+      walk.result.sampledBytes += size;
+      walk.result.largestSample = kj::max(walk.result.largestSample, size);
+    }
+    if ((sample || walk.result.objects % OBJECTS_PER_CLOCK_CHECK == 0) && clock.now() >= deadline) {
+      return kj::none;
+    }
+  }
+
+  auto result = walk.result;
+  nativeMemoryWalk = kj::none;
+  return result;
 }
 
 void HeapTracer::substituteCppgcShimForTest(
