@@ -5723,6 +5723,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
           loadedAt(loadedAt),
           nextWarning(loadedAt),
           nextForcedGc(loadedAt),
+          nextNativeMemoryGc(loadedAt),
           nextNativeMemoryWarning(loadedAt) {}
     ~LiveWorker() noexcept(false) {
       memoryLimit->clearOnStopped();
@@ -5763,6 +5764,8 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     // that was first seen.
     kj::Maybe<uint> fullGcCountWhenHigh;
     kj::TimePoint nextForcedGc;
+    // When the estimate of native memory may collect this copy's garbage again.
+    kj::TimePoint nextNativeMemoryGc;
     kj::TimePoint nextNativeMemoryWarning;
 
     // The namespace is gone, or about to be.
@@ -5816,11 +5819,12 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     size_t workers = 0;
     size_t nativeMemory = 0;
     size_t teeBuffers = 0;
-    kj::Duration longestCheck = 0 * kj::SECONDS;
   };
   kj::Maybe<NativeMemoryRound> nativeMemoryRound;
   kj::Maybe<kj::TimePoint> nextNativeMemoryRound;
   kj::Maybe<kj::TimePoint> nextNativeMemorySummary;
+  // Since the last summary at WARNING, a garbage collection included.
+  kj::Duration longestNativeMemoryCheck = 0 * kj::SECONDS;
 
   void retainWhileStarting(kj::Rc<WorkerStubImpl>& stub);
 
@@ -6163,17 +6167,18 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     auto& clock = kj::systemPreciseMonotonicClock();
     auto start = clock.now();
     bool finished = continueRound(round, unaccounted, start + NATIVE_MEMORY_CHECK_TIME);
-    round.longestCheck = kj::max(round.longestCheck, clock.now() - start);
+    longestNativeMemoryCheck = kj::max(longestNativeMemoryCheck, clock.now() - start);
     if (!finished) return;
 
     auto message =
         kj::str("estimated the native memory of dynamic Workers; namespace = ", namespaceName,
             "; workers = ", round.workers, "; estimatedNativeMemory = ", round.nativeMemory,
             "; teeBufferMemory = ", round.teeBuffers, "; unaccountedMemory = ", unaccounted,
-            "; longestCheckMicros = ", round.longestCheck / kj::MICROSECONDS);
+            "; longestCheckMicros = ", longestNativeMemoryCheck / kj::MICROSECONDS);
     nativeMemoryRound = kj::none;
     if (now >= nextNativeMemorySummary.orDefault(now)) {
       nextNativeMemorySummary = now + WARNING_INTERVAL;
+      longestNativeMemoryCheck = 0 * kj::SECONDS;
       KJ_LOG(WARNING, kj::str(message));
     } else {
       KJ_LOG(INFO, kj::str(message));
@@ -6238,6 +6243,10 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       return false;
     }
     if (!collectedGarbage) {
+      // The collection stops every Worker of the process, so at most one per copy and hour.
+      // It does not count as one of checkMemory()'s own, which must not have to wait for it.
+      if (now < worker.nextNativeMemoryGc) return false;
+      worker.nextNativeMemoryGc = now + WARNING_INTERVAL;
       service.collectGarbage();
       return true;
     }
