@@ -2604,6 +2604,323 @@ KJ_TEST("ReadableStream pumpTo cancels a pending sink write when the pump is dro
   KJ_ASSERT(events[2] == "sink was destroyed");
 }
 
+// What a pump did with its NoopSink, for tests to check after the pump has dropped the sink.
+struct SinkStats {
+  uint writes = 0;
+  size_t bytes = 0;
+  uint ends = 0;
+  uint destroyed = 0;
+};
+
+struct NoopSink final: public WritableStreamSink {
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> onWrite;
+  kj::Maybe<SinkStats&> stats;
+
+  ~NoopSink() {
+    KJ_IF_SOME(s, stats) {
+      ++s.destroyed;
+    }
+  }
+
+  void signalWrite(size_t size) {
+    KJ_IF_SOME(s, stats) {
+      ++s.writes;
+      s.bytes += size;
+    }
+    KJ_IF_SOME(f, onWrite) {
+      f->fulfill();
+      onWrite = kj::none;
+    }
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    signalWrite(buffer.size());
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    size_t size = 0;
+    for (auto& piece: pieces) size += piece.size();
+    signalWrite(size);
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> end() override {
+    KJ_IF_SOME(s, stats) {
+      ++s.ends;
+    }
+    return kj::READY_NOW;
+  }
+  void abort(kj::Exception reason) override {}
+};
+
+// Fails every write.
+struct FailingSink final: public WritableStreamSink {
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    return KJ_EXCEPTION(FAILED, "jsg.Error: sink failed");
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    return KJ_EXCEPTION(FAILED, "jsg.Error: sink failed");
+  }
+  kj::Promise<void> end() override {
+    return kj::READY_NOW;
+  }
+  void abort(kj::Exception reason) override {}
+};
+
+kj::Own<TestFixture> makeJsStreamsFixture(capnp::MallocMessageBuilder& flagsBuilder) {
+  auto featureFlags = flagsBuilder.initRoot<CompatibilityFlags>();
+  featureFlags.setStreamsJavaScriptControllers(true);
+  return kj::heap<TestFixture>(TestFixture::SetupParams{.featureFlags = featureFlags.asReader()});
+}
+
+KJ_TEST("ReadableStream pumpTo cancels the source when the pump is dropped mid-stream") {
+  // When the consumer of a pump goes away (e.g. the client disconnects and the HTTP layer drops
+  // the response-body pump) while the source is idle, the source's cancel algorithm must run so
+  // that it stops producing data.
+  capnp::MallocMessageBuilder flagsBuilder;
+  auto fixture = makeJsStreamsFixture(flagsBuilder);
+
+  uint cancelCount = 0;
+  bool reasonWasUndefined = false;
+  SinkStats stats;
+  auto firstWrite = kj::newPromiseAndFulfiller<void>();
+  kj::Maybe<jsg::Ref<ReadableStreamDefaultController>> streamController;
+  kj::Maybe<kj::Promise<DeferredProxy<void>>> pump;
+
+  auto request = fixture->newIncomingRequest();
+  fixture->enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto& js = env.js;
+    auto stream = ReadableStream::constructor(js,
+        UnderlyingSource{
+          .start =
+              [&](jsg::Lock& js, auto controller) {
+      auto& c = KJ_REQUIRE_NONNULL(
+          controller.template tryGet<jsg::Ref<ReadableStreamDefaultController>>());
+      streamController = c.addRef();
+      // One chunk so the pump makes progress; the stream stays open afterwards.
+      c->enqueue(js, jsg::JsValue(v8::ArrayBuffer::New(js.v8Isolate, 10)));
+      return js.resolvedPromise();
+    },
+          // Never enqueues, so after the first chunk the pump's read stays pending.
+          .pull = [](jsg::Lock& js, auto controller) { return js.resolvedPromise(); },
+          .cancel = [&](jsg::Lock& js, jsg::JsValue reason) -> jsg::Promise<void> {
+      ++cancelCount;
+      reasonWasUndefined = reason.isUndefined();
+      return js.resolvedPromise();
+    },
+        },
+        kj::none);
+
+    auto sink = kj::heap<NoopSink>();
+    sink->onWrite = kj::mv(firstWrite.fulfiller);
+    sink->stats = stats;
+    pump = stream->pumpTo(js, kj::mv(sink), true);
+  });
+
+  firstWrite.promise.wait(fixture->getWaitScope());
+
+  // The sink's writes complete immediately, so once the event loop is idle, an unfinished pump can
+  // only be waiting for its next read. A chunk enqueued now is delivered by that pending read.
+  KJ_ASSERT(!KJ_ASSERT_NONNULL(pump).poll(fixture->getWaitScope()));
+  KJ_ASSERT(stats.writes == 1);
+  fixture->enterContext(*request, [&](const TestFixture::Environment& env) {
+    KJ_ASSERT_NONNULL(streamController)
+        ->enqueue(env.js, jsg::JsValue(v8::ArrayBuffer::New(env.js.v8Isolate, 5)));
+  });
+  KJ_ASSERT(!KJ_ASSERT_NONNULL(pump).poll(fixture->getWaitScope()));
+  KJ_ASSERT(stats.writes == 2);
+  KJ_ASSERT(stats.bytes == 15);
+  KJ_ASSERT(stats.destroyed == 0);
+  KJ_ASSERT(cancelCount == 0);
+
+  // Drop the pump while it is suspended waiting for more data.
+  pump = kj::none;
+  KJ_ASSERT(stats.destroyed == 1);
+
+  fixture->drainAndDestroy(kj::mv(request));
+  KJ_ASSERT(cancelCount == 1);
+  KJ_ASSERT(reasonWasUndefined);
+  KJ_ASSERT(stats.writes == 2);
+  KJ_ASSERT(stats.ends == 0);
+  KJ_ASSERT(stats.destroyed == 1);
+}
+
+KJ_TEST("ReadableStream pumpTo does not cancel the source after the pump completes") {
+  capnp::MallocMessageBuilder flagsBuilder;
+  auto fixture = makeJsStreamsFixture(flagsBuilder);
+
+  uint cancelCount = 0;
+  SinkStats stats;
+  kj::Maybe<kj::Promise<DeferredProxy<void>>> pump;
+
+  auto request = fixture->newIncomingRequest();
+  fixture->enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto& js = env.js;
+    auto stream = ReadableStream::constructor(js,
+        UnderlyingSource{
+          .start =
+              [](jsg::Lock& js, auto controller) {
+      auto& c = KJ_REQUIRE_NONNULL(
+          controller.template tryGet<jsg::Ref<ReadableStreamDefaultController>>());
+      c->enqueue(js, jsg::JsValue(v8::ArrayBuffer::New(js.v8Isolate, 10)));
+      c->close(js);
+      return js.resolvedPromise();
+    },
+          .cancel = [&](jsg::Lock& js, jsg::JsValue) -> jsg::Promise<void> {
+      ++cancelCount;
+      return js.resolvedPromise();
+    },
+        },
+        kj::none);
+
+    auto sink = kj::heap<NoopSink>();
+    sink->stats = stats;
+    pump = stream->pumpTo(js, kj::mv(sink), true);
+  });
+
+  KJ_ASSERT_NONNULL(pump).wait(fixture->getWaitScope());
+  pump = kj::none;
+
+  fixture->drainAndDestroy(kj::mv(request));
+  KJ_ASSERT(cancelCount == 0);
+  KJ_ASSERT(stats.bytes == 10);
+  KJ_ASSERT(stats.ends == 1);
+  KJ_ASSERT(stats.destroyed == 1);
+}
+
+KJ_TEST("ReadableStream pumpTo cancels the source once with the sink's error") {
+  capnp::MallocMessageBuilder flagsBuilder;
+  auto fixture = makeJsStreamsFixture(flagsBuilder);
+
+  uint cancelCount = 0;
+  kj::String cancelReason;
+  kj::Maybe<kj::Promise<DeferredProxy<void>>> pump;
+
+  auto request = fixture->newIncomingRequest();
+  fixture->enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto& js = env.js;
+    auto stream = ReadableStream::constructor(js,
+        UnderlyingSource{
+          .start =
+              [](jsg::Lock& js, auto controller) {
+      auto& c = KJ_REQUIRE_NONNULL(
+          controller.template tryGet<jsg::Ref<ReadableStreamDefaultController>>());
+      c->enqueue(js, jsg::JsValue(v8::ArrayBuffer::New(js.v8Isolate, 10)));
+      return js.resolvedPromise();
+    },
+          .pull = [](jsg::Lock& js, auto controller) { return js.resolvedPromise(); },
+          .cancel = [&](jsg::Lock& js, jsg::JsValue reason) -> jsg::Promise<void> {
+      ++cancelCount;
+      cancelReason = reason.toString(js);
+      return js.resolvedPromise();
+    },
+        },
+        kj::none);
+    pump = stream->pumpTo(js, kj::heap<FailingSink>(), true);
+  });
+
+  // The pump reports the sink's error once the source's cancel algorithm has finished.
+  KJ_EXPECT_THROW_MESSAGE("sink failed", KJ_ASSERT_NONNULL(pump).wait(fixture->getWaitScope()));
+  KJ_ASSERT(cancelCount == 1);
+  KJ_ASSERT(cancelReason == "Error: sink failed", cancelReason);
+
+  pump = kj::none;
+  fixture->drainAndDestroy(kj::mv(request));
+  KJ_ASSERT(cancelCount == 1);
+}
+
+KJ_TEST("ReadableStream pumpTo dropped while canceling after a sink error cancels only once") {
+  // A failed write makes the pump cancel the source with the sink's error. Dropping the pump while
+  // that cancel is still pending must not run the source's cancel algorithm again.
+  capnp::MallocMessageBuilder flagsBuilder;
+  auto fixture = makeJsStreamsFixture(flagsBuilder);
+
+  uint cancelCount = 0;
+  bool reasonWasUndefined = true;
+  auto canceled = kj::newPromiseAndFulfiller<void>();
+  kj::Maybe<jsg::Promise<void>::Resolver> cancelResolver;
+  kj::Maybe<kj::Promise<DeferredProxy<void>>> pump;
+
+  auto request = fixture->newIncomingRequest();
+  fixture->enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto& js = env.js;
+    auto stream = ReadableStream::constructor(js,
+        UnderlyingSource{
+          .start =
+              [](jsg::Lock& js, auto controller) {
+      auto& c = KJ_REQUIRE_NONNULL(
+          controller.template tryGet<jsg::Ref<ReadableStreamDefaultController>>());
+      c->enqueue(js, jsg::JsValue(v8::ArrayBuffer::New(js.v8Isolate, 10)));
+      return js.resolvedPromise();
+    },
+          .pull = [](jsg::Lock& js, auto controller) { return js.resolvedPromise(); },
+          .cancel = [&](jsg::Lock& js, jsg::JsValue reason) -> jsg::Promise<void> {
+      ++cancelCount;
+      reasonWasUndefined = reason.isUndefined();
+      canceled.fulfiller->fulfill();
+      // Stays pending, so the pump is still waiting for the cancel when it is dropped.
+      auto prp = js.newPromiseAndResolver<void>();
+      cancelResolver = kj::mv(prp.resolver);
+      return kj::mv(prp.promise);
+    },
+        },
+        kj::none);
+    pump = stream->pumpTo(js, kj::heap<FailingSink>(), true);
+  });
+
+  canceled.promise.wait(fixture->getWaitScope());
+  KJ_ASSERT(cancelCount == 1);
+  KJ_ASSERT(!reasonWasUndefined);
+
+  pump = kj::none;
+
+  fixture->drainAndDestroy(kj::mv(request));
+  KJ_ASSERT(cancelCount == 1);
+  KJ_ASSERT(!reasonWasUndefined);
+}
+
+KJ_TEST("ReadableStream pumpTo dropped during IoContext teardown does not cancel") {
+  // A pump can be owned by the IoContext's own task sets, in which case it is dropped while the
+  // IoContext is being destroyed. There is nothing left to run the cancel algorithm in, so the
+  // drop must be a safe no-op.
+  capnp::MallocMessageBuilder flagsBuilder;
+  auto fixture = makeJsStreamsFixture(flagsBuilder);
+
+  uint cancelCount = 0;
+  auto firstWrite = kj::newPromiseAndFulfiller<void>();
+
+  auto request = fixture->newIncomingRequest();
+  fixture->enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto& js = env.js;
+    auto stream = ReadableStream::constructor(js,
+        UnderlyingSource{
+          .start =
+              [](jsg::Lock& js, auto controller) {
+      auto& c = KJ_REQUIRE_NONNULL(
+          controller.template tryGet<jsg::Ref<ReadableStreamDefaultController>>());
+      c->enqueue(js, jsg::JsValue(v8::ArrayBuffer::New(js.v8Isolate, 10)));
+      return js.resolvedPromise();
+    },
+          .pull = [](jsg::Lock& js, auto controller) { return js.resolvedPromise(); },
+          .cancel = [&](jsg::Lock& js, jsg::JsValue) -> jsg::Promise<void> {
+      ++cancelCount;
+      return js.resolvedPromise();
+    },
+        },
+        kj::none);
+
+    auto sink = kj::heap<NoopSink>();
+    sink->onWrite = kj::mv(firstWrite.fulfiller);
+    env.context.addTask(stream->pumpTo(js, kj::mv(sink), true).then([](DeferredProxy<void> p) {
+      return kj::mv(p.proxyTask);
+    }));
+  });
+
+  firstWrite.promise.wait(fixture->getWaitScope());
+
+  // Destroying the request destroys the IoContext, and with it the task that owns the pump.
+  fixture->drainAndDestroy(kj::mv(request));
+  KJ_ASSERT(cancelCount == 0);
+}
+
 }  // namespace
 }  // namespace workerd::api
 
