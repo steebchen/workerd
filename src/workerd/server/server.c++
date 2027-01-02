@@ -5706,6 +5706,9 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   static constexpr size_t NATIVE_MEMORY_SAMPLE_SIZE = 1000;
   static constexpr kj::Duration NATIVE_MEMORY_CHECK_TIME = 5 * kj::MILLISECONDS;
   static constexpr kj::Duration NATIVE_MEMORY_INTERVAL = 5 * kj::MINUTES;
+  // A copy with a larger heap is not garbage collected for its estimate, as every Worker of the
+  // process waits for that: about 120 ms below this size, and half a second at 420 MiB.
+  static constexpr size_t NATIVE_MEMORY_MAX_COLLECTED_HEAP = 128 * 1024 * 1024;
 
   class WorkerStubImpl;
 
@@ -6228,13 +6231,14 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     if (budget == 0 || !worker.cached || worker.keptOverBudget) return false;
     if (now < worker.nextNativeMemoryWarning) return false;
 
-    auto live = liveMemory(worker, service.getCurrentMemoryUsage());
+    auto usage = service.getCurrentMemoryUsage();
+    auto live = liveMemory(worker, usage);
     if (live > budget || saturatingAdd(live, native) <= budget) return false;
     if (now - worker.loadedAt <= REPEATED_DROP_WINDOW &&
         budgetDrops.find(KJ_ASSERT_NONNULL(worker.name)) != kj::none) {
       return false;
     }
-    if (!withoutGarbage) {
+    if (!withoutGarbage && usage.heap <= NATIVE_MEMORY_MAX_COLLECTED_HEAP) {
       // The collection stops every Worker of the process, so at most one per copy and hour.
       // It does not count as one of checkMemory()'s own, which must not have to wait for it.
       if (now < worker.nextNativeMemoryGc) return false;
@@ -6253,7 +6257,8 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     KJ_LOG(WARNING,
         kj::str("would drop dynamic Worker over its memory budget with its native memory; ",
             describe(worker, live), "; estimatedNativeMemory = ", native,
-            "; teeBufferMemory = ", teeBuffers, "; memoryBudget = ", budget));
+            "; teeBufferMemory = ", teeBuffers, "; memoryBudget = ", budget,
+            withoutGarbage ? ""_kj : "; garbage not collected"_kj));
     return false;
   }
 

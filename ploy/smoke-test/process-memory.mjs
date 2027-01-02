@@ -12,8 +12,8 @@
 // - forgotten: the tenant gives its memory up between that collection and the second estimate, and
 //   takes it again. It is still named, though the next collection is an hour away.
 // - many: one object holds a million values. Looking at it must not take longer than at others.
-// - heavy384, heavy512: how long the collection for the estimate takes with a heap full of small
-//   objects, close to budgets of 384 and 512 MiB.
+// - small, large: heaps full of small objects, below and above the size up to which garbage is
+//   collected for the estimate. Both tenants are named. Nobody waits for the large one.
 //
 // Usage: node process-memory.mjs <workerd binary>
 import { spawn } from 'node:child_process';
@@ -53,6 +53,9 @@ const FORGOTTEN_MS = 500_000;
 // More than one check, so that it sees that the memory is gone.
 const GONE_MS = 12_000;
 const COLLECTED = 'collected the garbage of a dynamic Worker for its estimate';
+// Every Worker of the process waits for a collection.
+const LONGEST_COLLECTION_MS = 250;
+const NOT_COLLECTED = '; garbage not collected';
 const DROPPED = 'dropped dynamic Worker';
 const WOULD_DROP = 'would drop dynamic Worker';
 const LINE = 'process memory is high and not accounted for';
@@ -72,7 +75,7 @@ function check(what, ok, detail) {
 
 async function scenario(
   port,
-  { settings, path, duration, grow, forget, untilCollected, flags = '' }
+  { settings, path, duration, grow, forget, until, flags = '' }
 ) {
   const file = join(dir, `${port}.capnp`);
   writeFileSync(
@@ -147,7 +150,7 @@ const config :Workerd.Config = (
         back = true;
         await get(`${path}?name=tenant`);
       }
-      if (untilCollected && log.includes(COLLECTED)) break;
+      if (until && log.includes(until)) break;
       const begin = performance.now();
       answers = await get('/?name=neighbour');
       longestMs = Math.max(longestMs, performance.now() - begin);
@@ -242,18 +245,18 @@ try {
       }),
     ]);
   // Afterwards, as a collection uses all cores.
-  const [heavy384, heavy512] = await Promise.all([
+  const [small, large] = await Promise.all([
     scenario(8103, {
-      settings: `${target(160)}, ${report}, workerMemoryBudgetBytes = ${384 * MIB}`,
-      path: '/objects/3600000',
+      settings: `${target(160)}, ${report}, workerMemoryBudgetBytes = ${200 * MIB}`,
+      path: '/objects/1000000',
       duration: REPORT_MS,
-      untilCollected: true,
+      until: WOULD_DROP,
     }),
     scenario(8104, {
       settings: `${target(160)}, ${report}, workerMemoryBudgetBytes = ${512 * MIB}`,
-      path: '/objects/5000000',
+      path: '/objects/7500000',
       duration: REPORT_MS,
-      untilCollected: true,
+      until: WOULD_DROP,
     }),
   ]);
   for (const [name, r] of Object.entries({
@@ -266,8 +269,8 @@ try {
     enforced,
     forgotten,
     many,
-    heavy384,
-    heavy512,
+    small,
+    large,
   })) {
     console.log(
       `     ${name.padEnd(8)} process ${r.start.toFixed(0)} MiB at the start, ${r.peak.toFixed(0)} with the tenant, ` +
@@ -397,18 +400,32 @@ try {
       longest < LONGEST_ESTIMATE_MS,
     `${longest} ms`
   );
-  for (const [name, r] of Object.entries({ heavy384, heavy512 })) {
-    const line = r.collected.join();
-    const size = Number(/memoryUsage = (\d+)/.exec(line)?.[1]) / MIB;
-    const ms = Number(/micros = (\d+)/.exec(line)?.[1]) / 1000;
-    // How long depends on the heap and the machine. This is here to be read.
-    check(
-      `the collection was measured (${name})`,
-      ms > 0 && r.dropped === 0,
-      `${ms} ms for ${size.toFixed(0)} MiB`
-    );
-  }
-  for (const [name, r] of Object.entries({ held, counted, objects, tee }))
+  const size = (line) =>
+    (Number(/memoryUsage = (\d+)/.exec(line)?.[1]) / MIB).toFixed(0);
+  const ms = Number(/micros = (\d+)/.exec(small.collected[0])?.[1]) / 1000;
+  check(
+    'the garbage of a small heap is collected, and not for long',
+    small.collected.length === 1 &&
+      ms < LONGEST_COLLECTION_MS &&
+      small.wouldDrop.length === 1 &&
+      !small.wouldDrop[0].includes(NOT_COLLECTED),
+    `${ms} ms for ${size(small.collected[0])} MiB`
+  );
+  check(
+    'that of a large heap is not, and its line says so',
+    !large.collected.length &&
+      large.wouldDrop.length === 1 &&
+      large.wouldDrop[0].includes(NOT_COLLECTED),
+    `${size(large.wouldDrop[0])} MiB`
+  );
+  for (const [name, r] of Object.entries({
+    held,
+    counted,
+    objects,
+    tee,
+    small,
+    large,
+  }))
     check(
       `nobody is unloaded (${name})`,
       r.loads === '1' && r.dropped === 0,

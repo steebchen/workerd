@@ -17,7 +17,7 @@ export default {
       retained.push(headers);
     }
     if (url.pathname.startsWith("/objects/")) {
-      // Small objects that refer to each other all over the heap, about 90 bytes each.
+      // Small objects that refer to each other all over the heap, 65 bytes each.
       const all = [];
       const count = Number(url.pathname.slice(9));
       for (let i = 0; i < count; i++) {

@@ -564,8 +564,11 @@ struct Worker {
         # Whether to estimate the native memory of each Worker loaded by this loader while the process
         # is above `processMemoryTargetBytes` and much of its memory is in no Worker's account. A
         # warning is logged for each Worker that would be above `workerMemoryBudgetBytes` with that
-        # memory added. This is for comparing the estimate with reality: no Worker is unloaded or
-        # stopped because of it, and it counts towards no limit. Has no effect without those two.
+        # memory added. Its garbage is collected first, which stops the whole process for a moment. With
+        # a heap above 128 MiB that would take too long. The warning then ends with "garbage not
+        # collected", and the Worker can hold less than it says. This is for comparing the estimate
+        # with reality: no Worker is unloaded or stopped because of it, and it counts towards no
+        # limit. Has no effect without those two.
         #
         # Bindings which specify the same `id` must also specify the same value.
 
