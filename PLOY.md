@@ -83,10 +83,15 @@ soft memory budget per loader binding:
   `loader.get()` for that name calls the code callback again and loads a fresh isolate.
 - Each eviction is logged at WARNING (visible at the default log level, and as a JSON line under
   `logging.structuredLogging`): `evicted dynamic Worker from loader cache; namespace = <binding>;
-  name = <name>; memoryUsage = <bytes>; totalCachedMemory = <bytes>; maxCachedMemory = <bytes>;
-  droppedWorkers = <count>; droppedMemory = <bytes>`. Count these per `name` to spot a Worker that
-  is evicted and reloaded repeatedly. The last two are the copies that were removed from the cache
-  and are still in use: evicting others cannot free that memory.
+  name = <name>; memoryUsage = <bytes>; liveMemory = <bytes>; totalCachedMemory = <bytes>;
+  maxCachedMemory = <bytes>; droppedWorkers = <count>; droppedMemory = <bytes>`. Count these per
+  `name` to spot a Worker that is evicted and reloaded repeatedly. The last two are the copies that
+  were removed from the cache and are still in use: evicting others cannot free that memory.
+- `memoryUsage` is what the Worker was charged, garbage included. `liveMemory` is what was left of it
+  after V8's last full garbage collection: the heap at its end, and the least external memory
+  measured since, because V8 frees buffers a while later. What the Worker has added since that
+  collection is not in it, garbage or not. The field is left out if V8 has not done a full garbage
+  collection in this copy yet. It is only for the log: the cache budget counts `memoryUsage`.
 - A Worker whose code callback fails is not kept: requests that wait for this load get the error, and
   the next `loader.get()` for that name calls the callback again. Upstream keeps the failure for the
   life of the process. A Worker that was fetched but fails to start is still kept, as its startup
@@ -170,6 +175,47 @@ Implementation: `src/workerd/server/isolate-memory-limit.c++` and `WorkerLoaderN
 and `ploy/smoke-test/memory.sh`, which checks the log lines and that a stream of another Worker goes
 on. `ploy/smoke-test/memory-bench.mjs` compares the time of first and further requests with the
 latest release.
+
+### Memory of all loaded Workers
+
+The lines above only name a Worker whose memory is high or that is removed. This build can also log
+regularly how the memory of the process is split up, off by default:
+
+```capnp
+(name = "loader", workerLoader = (workerMemoryReportSeconds = 600)),
+```
+
+One line at WARNING per interval, once the loader has been used: `memory of each loaded dynamic
+Worker; namespace = <binding>; processMegabytes = <MB>; workers = <count>; workerMegabytes = <MB>;
+otherWorkers = <count>; otherMegabytes = <MB>`, followed by `; name = <name>; megabytes = <MB>;
+liveMegabytes = <MB>; ageSeconds = <count>` for each copy above 50 MB, the largest first and at most
+20.
+
+1 MB is 1,000,000 bytes in this line. `workerMemoryBudgetBytes` and the other limits are often set in
+MiB: 512 MiB are 537 MB here.
+
+- `workers` and `workerMegabytes` are all loaded copies, `otherWorkers` and `otherMegabytes` those
+  that the line does not name. A copy that was removed from the cache and is still in use counts,
+  too, and has `droppedForSeconds` at the end.
+- `megabytes` is what the copy was charged when it was measured last: V8 heap, external memory and
+  source, garbage included. `megabytes = loading` is a copy that has no size yet, because it is still
+  loading. It does not mean that the copy is busy with a request.
+- `liveMegabytes` is `liveMemory` of the eviction line above: what was left after V8's last full
+  garbage collection. So a copy can have many `megabytes` and rightly stay. The budget and the limit
+  are compared with the same heap, but with all buffers that are there now. A copy that stays above
+  one of them is collected before anything happens to it.
+- Without `liveMegabytes`, V8 has not done a full garbage collection in this copy yet, which is
+  common below a few hundred MB. Nobody knows then how much of `megabytes` is garbage.
+- Writing the line measures nothing: it enters no isolate, collects no garbage and waits for nothing.
+  Without any of the limits above, this setting turns the 5-second check on.
+- `processMegabytes` is the memory of the process that is not backed by files, on Linux. What it has
+  beyond `workerMegabytes` is in no Worker's account: static Workers, native objects that V8 is not
+  told about, and freed memory that the allocator keeps.
+
+Set it on one loader only, as the memory of the process includes all of them.
+
+Implementation: `reportLoadedWorkers()` in `src/workerd/server/server.c++`. Test:
+`ploy/smoke-test/loaded-workers.mjs`.
 
 ### Dropping a Worker from the Worker Loader cache
 

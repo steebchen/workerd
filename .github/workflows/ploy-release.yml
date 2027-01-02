@@ -112,6 +112,8 @@ jobs:
         run: ./ploy/smoke-test/run.sh /tmp/workerd
       - name: Smoke test (memory limits)
         run: ./ploy/smoke-test/memory.sh /tmp/workerd
+      - name: Smoke test (memory of all loaded Workers)
+        run: node ploy/smoke-test/loaded-workers.mjs /tmp/workerd
       - name: Smoke test (dropped Workers)
         run: ./ploy/smoke-test/drop.sh /tmp/workerd
       - name: Request time compared to the latest release
