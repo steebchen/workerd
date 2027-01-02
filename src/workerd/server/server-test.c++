@@ -850,6 +850,107 @@ KJ_TEST("Server: UDP listener survives connect() handler exceptions") {
   }
 }
 
+KJ_TEST("Server: client disconnect cancels a JavaScript ReadableStream response body") {
+  TestServer test(singleWorker(R"((
+    compatibilityDate = "2024-10-01",
+    modules = [
+      ( name = "worker",
+        esModule =
+          `let state = "none";
+          `let cancels = 0;
+          `export default {
+          `  fetch(req) {
+          `    if (new URL(req.url).pathname == "/state") {
+          `      return new Response(state);
+          `    }
+          `    state = "streaming";
+          `    return new Response(new ReadableStream({
+          `      start(c) { c.enqueue(new TextEncoder().encode("first")); },
+          `      // Keep the source waiting on I/O so the request is not considered hung.
+          `      pull(c) { return new Promise(resolve => setTimeout(resolve, 1000000)); },
+          `      cancel(reason) { state = "canceled:" + reason + ":" + ++cancels; },
+          `    }));
+          `  }
+          `}
+      )
+    ]
+  ))"_kj));
+
+  test.start();
+
+  {
+    auto conn = test.connect("test-addr");
+    conn.sendHttpGet("/stream");
+    conn.recv(R"(
+      HTTP/1.1 200 OK
+      Transfer-Encoding: chunked
+
+      5
+      first
+    )"_blockquote);
+    // Dropping the connection here disconnects the client while the body is still open.
+  }
+
+  auto conn = test.connect("test-addr");
+  conn.httpGet200("/state", "canceled:undefined:1");
+}
+
+KJ_TEST("Server: a stream's cancel() that never settles is given up after 30 seconds") {
+  // The interval belongs to the streaming request, so it ticks for as long as that request is kept.
+  TestServer test(singleWorker(R"((
+    compatibilityDate = "2024-10-01",
+    modules = [
+      ( name = "worker",
+        esModule =
+          `let cancels = 0;
+          `let ticks = 0;
+          `export default {
+          `  fetch(req) {
+          `    if (new URL(req.url).pathname == "/state") {
+          `      return new Response(cancels + " cancels, " + ticks + " ticks");
+          `    }
+          `    return new Response(new ReadableStream({
+          `      start(c) {
+          `        setInterval(() => { ++ticks; }, 8000);
+          `        c.enqueue(new TextEncoder().encode("first"));
+          `      },
+          `      cancel() {
+          `        ++cancels;
+          `        return new Promise(() => {});
+          `      },
+          `    }));
+          `  }
+          `}
+      )
+    ]
+  ))"_kj));
+
+  test.start();
+
+  {
+    auto conn = test.connect("test-addr");
+    conn.sendHttpGet("/stream");
+    conn.recv(R"(
+      HTTP/1.1 200 OK
+      Transfer-Encoding: chunked
+
+      5
+      first
+    )"_blockquote);
+    // Dropping the connection here disconnects the client while the body is still open.
+  }
+
+  test.connect("test-addr").httpGet200("/state", "1 cancels, 0 ticks");
+
+  // The cancel algorithm still has time, so the request is alive.
+  test.wait(20);
+  test.connect("test-addr").httpGet200("/state", "1 cancels, 2 ticks");
+
+  // The request is released after 30 seconds: the tick at 24 seconds was the last one.
+  test.wait(100);
+  test.connect("test-addr").httpGet200("/state", "1 cancels, 3 ticks");
+}
+
 KJ_TEST("Server: serve basic Service Worker") {
   TestServer test(singleWorker(R"((
     compatibilityDate = "2022-08-17",
