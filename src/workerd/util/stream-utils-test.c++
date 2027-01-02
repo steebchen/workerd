@@ -115,5 +115,79 @@ KJ_TEST("AbortableInputStream tryReadSync") {
   KJ_EXPECT(stream->tryReadSync(kj::arrayPtr(buf), 1) == kj::none);
 }
 
+KJ_TEST("newCountedTee counts what each branch has not read yet") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+
+  auto count = kj::arc<TeeBufferCount>();
+  auto pipe = kj::newOneWayPipe();
+  auto tee = newCountedTee(kj::mv(pipe.in), kj::maxValue, count.addRef());
+  kj::byte buf[8]{};
+
+  auto write = pipe.out->write("foobar"_kjb);
+  KJ_EXPECT(tee.branches[0]->tryRead(buf, 6, 8).wait(ws) == 6);
+  write.wait(ws);
+  KJ_EXPECT(count->get() == 6);
+
+  // A copy of the branch that is behind has the same bytes once more.
+  auto third = KJ_ASSERT_NONNULL(tee.branches[1]->tryTee(kj::maxValue));
+  KJ_EXPECT(count->get() == 12);
+
+  KJ_EXPECT(tee.branches[1]->tryRead(buf, 2, 2).wait(ws) == 2);
+  KJ_EXPECT(count->get() == 10);
+  KJ_EXPECT(tee.branches[1]->tryRead(buf, 4, 8).wait(ws) == 4);
+  KJ_EXPECT(count->get() == 6);
+
+  // Dropping a branch frees what it holds, and it gets nothing more.
+  third = nullptr;
+  KJ_EXPECT(count->get() == 0);
+  write = pipe.out->write("baz"_kjb);
+  KJ_EXPECT(tee.branches[0]->tryRead(buf, 3, 8).wait(ws) == 3);
+  write.wait(ws);
+  KJ_EXPECT(count->get() == 3);
+
+  tee.branches[0] = nullptr;
+  KJ_EXPECT(count->get() == 3);
+  tee.branches[1] = nullptr;
+  KJ_EXPECT(count->get() == 0);
+}
+
+KJ_TEST("newCountedTee counts bytes that leave through a pump") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+
+  auto count = kj::arc<TeeBufferCount>();
+  auto pipe = kj::newOneWayPipe();
+  auto tee = newCountedTee(kj::mv(pipe.in), kj::maxValue, count.addRef());
+  kj::byte buf[8]{};
+
+  auto write = pipe.out->write("foobar"_kjb);
+  KJ_EXPECT(tee.branches[0]->tryRead(buf, 6, 8).wait(ws) == 6);
+  write.wait(ws);
+  KJ_EXPECT(count->get() == 6);
+
+  auto target = kj::newOneWayPipe();
+  auto pump = tee.branches[1]->pumpTo(*target.out);
+  KJ_EXPECT(target.in->tryRead(buf, 6, 8).wait(ws) == 6);
+  KJ_EXPECT(kj::arrayPtr(buf).first(6) == "foobar"_kjb);
+  KJ_EXPECT(count->get() == 0);
+
+  pipe.out = nullptr;
+  KJ_EXPECT(pump.wait(ws) == 6);
+}
+
+KJ_TEST("newCountedTee does not count a stream whose branches share their bytes") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+
+  auto count = kj::arc<TeeBufferCount>();
+  auto tee = newCountedTee(newMemoryInputStream("foobar"_kj, kj::Own<void>(kj::heap<int>(0))),
+      kj::maxValue, count.addRef());
+  kj::byte buf[8]{};
+  KJ_EXPECT(tee.branches[0]->tryRead(buf, 6, 8).wait(ws) == 6);
+  KJ_EXPECT(count->get() == 0);
+  KJ_EXPECT(tee.branches[1]->tryRead(buf, 6, 8).wait(ws) == 6);
+}
+
 }  // namespace
 }  // namespace workerd

@@ -14,6 +14,7 @@
 #include <workerd/jsg/iterator.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/util/autogate.h>
+#include <workerd/util/stream-utils.h>
 #include <workerd/util/strong-bool.h>
 
 #include <kj/common.h>
@@ -1743,6 +1744,7 @@ kj::Array<jsg::Ref<ReadableStreamNativeSource>> ReadableStreamNativeSource::tee(
 
   auto& ioContext = IoContext::current();
   auto limit = ioContext.getLimitEnforcer().getBufferingLimit();
+  auto& teeBufferCount = ioContext.getWorker().getIsolate().getTeeBufferCount();
 
   auto branches = [&]() -> ReadableStreamSource::Tee {
     if (pullInFlight) {
@@ -1757,9 +1759,9 @@ kj::Array<jsg::Ref<ReadableStreamNativeSource>> ReadableStreamNativeSource::tee(
         .fulfiller = kj::mv(paf.fulfiller),
         .source = kj::Own<ReadableStreamSource>(kj::mv(active.source)),
       }));
-      auto tee = kj::newTee(kj::heap<TeeInputAdapter>(kj::heap<InFlightTeeSource>(
-                                stash.releaseAsArray(), kj::mv(paf.promise), length)),
-          limit);
+      auto tee = newCountedTee(kj::heap<TeeInputAdapter>(kj::heap<InFlightTeeSource>(
+                                   stash.releaseAsArray(), kj::mv(paf.promise), length)),
+          limit, teeBufferCount.addRef());
       return ReadableStreamSource::Tee{
         .branches = {kj::heap<TeeBranchSource>(wrapTeeBranch(kj::mv(tee.branches[0]))),
           kj::heap<TeeBranchSource>(wrapTeeBranch(kj::mv(tee.branches[1])))},
@@ -1773,8 +1775,9 @@ kj::Array<jsg::Ref<ReadableStreamNativeSource>> ReadableStreamNativeSource::tee(
     // out of its IoOwn and run it through kj::newTee, with each branch wrapped back into
     // a ReadableStreamSource. wrapTeeBranch applies the same tee error
     // translation the legacy path uses.
-    auto tee = kj::newTee(
-        kj::heap<TeeInputAdapter>(kj::Own<ReadableStreamSource>(kj::mv(active.source))), limit);
+    auto tee = newCountedTee(
+        kj::heap<TeeInputAdapter>(kj::Own<ReadableStreamSource>(kj::mv(active.source))), limit,
+        teeBufferCount.addRef());
     return ReadableStreamSource::Tee{
       .branches = {kj::heap<TeeBranchSource>(wrapTeeBranch(kj::mv(tee.branches[0]))),
         kj::heap<TeeBranchSource>(wrapTeeBranch(kj::mv(tee.branches[1])))},

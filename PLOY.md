@@ -83,8 +83,9 @@ soft memory budget per loader binding:
   `loader.get()` for that name calls the code callback again and loads a fresh isolate.
 - Each eviction is logged at WARNING (visible at the default log level, and as a JSON line under
   `logging.structuredLogging`): `evicted dynamic Worker from loader cache; namespace = <binding>;
-  name = <name>; memoryUsage = <bytes>; totalCachedMemory = <bytes>; maxCachedMemory = <bytes>;
-  droppedWorkers = <count>; droppedMemory = <bytes>`. Count these per `name` to spot a Worker that
+  name = <name>; memoryUsage = <bytes>; liveMemory = <bytes>; totalCachedMemory = <bytes>;
+  maxCachedMemory = <bytes>; droppedWorkers = <count>; droppedMemory = <bytes>`. `liveMemory` is
+  left out until V8 has done a full garbage collection. Count these per `name` to spot a Worker that
   is evicted and reloaded repeatedly. The last two are the copies that were removed from the cache
   and are still in use: evicting others cannot free that memory.
 - A Worker whose code callback fails is not kept: requests that wait for this load get the error, and

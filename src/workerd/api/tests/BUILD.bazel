@@ -1343,6 +1343,13 @@ wd_test(
 )
 
 wd_test(
+    size = "enormous",
+    src = "worker-loader-native-memory-test.wd-test",
+    args = ["--experimental"],
+    data = ["worker-loader-native-memory-test.js"],
+)
+
+wd_test(
     src = "worker-loader-drop-test.wd-test",
     args = ["--experimental"],
     data = ["worker-loader-drop-test.js"],

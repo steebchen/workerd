@@ -37,6 +37,7 @@
 #include <workerd/server/actor-id-impl.h>
 #include <workerd/server/facet-tree-index.h>
 #include <workerd/server/fallback-service.h>
+#include <workerd/server/process-memory.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/exception.h>
 #include <workerd/util/http-util.h>
@@ -62,6 +63,7 @@
 #include <kj/glob-filter.h>
 #include <kj/map.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <ctime>
 
@@ -4881,6 +4883,22 @@ class Server::WorkerService final: public Service,
     });
   }
 
+  // Estimates the memory of native objects that getCurrentMemoryUsage() does not contain. Returns
+  // none at `deadline` if there is more to do. Then call it again.
+  kj::Maybe<size_t> estimateNativeMemory(kj::TimePoint deadline, size_t sampleSize) const {
+    return worker->runInLockScope(
+        Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock& lock) -> kj::Maybe<size_t> {
+      auto& tracer = jsg::HeapTracer::getTracer(lock.getIsolate());
+      return tracer.sampleNativeMemory(deadline, sampleSize)
+          .map([](jsg::NativeMemorySample sample) { return sample.estimate(); });
+    });
+  }
+
+  // What this Worker's tees buffer, which getCurrentMemoryUsage() does not contain either.
+  size_t getTeeBufferSize() const {
+    return worker->getIsolate().getTeeBufferCount()->get();
+  }
+
   // Runs a full garbage collection, including the buffers it finds.
   void collectGarbage() const {
     worker->runInLockScope(Worker::Lock::TakeSynchronously(kj::none), [](Worker::Lock& lock) {
@@ -5048,11 +5066,14 @@ struct FutureActorClassChannel {
   }
 };
 
-// Memory settings of a Worker Loader binding; see workerd.capnp. Zero means unlimited.
+// Memory settings of a Worker Loader binding; see workerd.capnp. Zero turns each of them off.
 struct WorkerLoaderMemoryLimits {
   uint64_t maxCachedMemoryBytes = 0;
   uint64_t workerMemoryBudgetBytes = 0;
   uint64_t workerMemoryLimitBytes = 0;
+  uint32_t workerMemoryReportSeconds = 0;
+  uint64_t processMemoryTargetBytes = 0;
+  bool reportNativeMemory = false;
 
   bool operator==(const WorkerLoaderMemoryLimits&) const = default;
 };
@@ -5436,6 +5457,9 @@ static kj::Maybe<WorkerdApi::Global> createBinding(kj::StringPtr workerName,
         .maxCachedMemoryBytes = loaderConf.getMaxCachedMemoryBytes(),
         .workerMemoryBudgetBytes = loaderConf.getWorkerMemoryBudgetBytes(),
         .workerMemoryLimitBytes = loaderConf.getWorkerMemoryLimitBytes(),
+        .workerMemoryReportSeconds = loaderConf.getWorkerMemoryReportSeconds(),
+        .processMemoryTargetBytes = loaderConf.getProcessMemoryTargetBytes(),
+        .reportNativeMemory = loaderConf.getReportNativeMemory(),
       };
       if (channel.memoryLimits.workerMemoryLimitBytes != 0 &&
           channel.memoryLimits.workerMemoryLimitBytes <
@@ -5667,6 +5691,25 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   static constexpr kj::Duration DROP_RECORD_LIFETIME = 24 * kj::HOURS;
   // Each copy whose memory is high is logged at most this often.
   static constexpr kj::Duration WARNING_INTERVAL = 1 * kj::HOURS;
+  // The regular report names copies above this size, and at most this many of them.
+  static constexpr size_t REPORTED_SIZE = 50'000'000;
+  static constexpr size_t MAX_REPORTED_WORKERS = 20;
+  // How much freed memory one check hands back. The event loop stands still meanwhile, so this is
+  // small enough for that not to be noticed.
+  static constexpr size_t RELEASE_PORTION = 32ull << 20;
+  // A process that is above its target for a shorter time is not reported.
+  static constexpr kj::Duration PROCESS_REPORT_DELAY = 2 * kj::MINUTES;
+  // The process is reported if more than this share of its target is not accounted for.
+  static constexpr size_t UNACCOUNTED_SHARE = 4;
+  // Native memory is estimated from about this many objects of each copy, for at most this long in
+  // each check, and all over again after a while.
+  static constexpr size_t NATIVE_MEMORY_SAMPLE_SIZE = 1000;
+  static constexpr kj::Duration NATIVE_MEMORY_CHECK_TIME = 5 * kj::MILLISECONDS;
+  static constexpr kj::Duration NATIVE_MEMORY_INTERVAL = 5 * kj::MINUTES;
+  // A copy with a larger heap is not garbage collected for its estimate, as every Worker of the
+  // process waits for that: about 120 ms below this size, and half a second at 420 MiB. Garbage
+  // counts, as nobody knows before the collection how much of the heap is in use.
+  static constexpr size_t NATIVE_MEMORY_MAX_COLLECTED_HEAP = 128 * 1024 * 1024;
 
   class WorkerStubImpl;
 
@@ -5683,7 +5726,9 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
           memoryLimit(kj::mv(memoryLimit)),
           loadedAt(loadedAt),
           nextWarning(loadedAt),
-          nextForcedGc(loadedAt) {}
+          nextForcedGc(loadedAt),
+          nextNativeMemoryGc(loadedAt),
+          nextNativeMemoryWarning(loadedAt) {}
     ~LiveWorker() noexcept(false) {
       memoryLimit->clearOnStopped();
     }
@@ -5696,7 +5741,8 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     // Name in the cache. None for unnamed dynamic isolates.
     const kj::Maybe<kj::String> name;
     kj::Rc<IsolateMemoryLimit> memoryLimit;
-    kj::Maybe<kj::Rc<WorkerService>> service;  // null if still starting up
+    kj::Maybe<kj::Rc<WorkerService>> service;  // null if still starting up, or if that failed
+    bool startupFailed = false;
     size_t retainedSourceSize = 0;
     // The app's callback has returned the code.
     bool sourceFetched = false;
@@ -5707,6 +5753,14 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
     // As of the last measurement.
     size_t memoryUsage = 0;
+    // The same without garbage, only for the log. None before V8's first full garbage collection, as
+    // nobody knows until then how much of it is garbage.
+    kj::Maybe<size_t> liveMemoryUsage;
+    // External memory in use after the last full garbage collection. V8 frees the buffers it found
+    // unreachable a while after the collection, so this is the least that was measured since.
+    size_t externalAfterFullGc = 0;
+    // The number of full garbage collections when that was measured.
+    uint measuredFullGcCount = 0;
     kj::TimePoint nextWarning;
     // Replacing this copy would not help, so only the limit applies to it.
     bool keptOverBudget = false;
@@ -5714,6 +5768,11 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     // that was first seen.
     kj::Maybe<uint> fullGcCountWhenHigh;
     kj::TimePoint nextForcedGc;
+    // When the estimate of native memory may collect this copy's garbage again, and whether it has
+    // and still has to look what is left. A round can end before that.
+    kj::TimePoint nextNativeMemoryGc;
+    bool collectedForEstimate = false;
+    kj::TimePoint nextNativeMemoryWarning;
 
     // The namespace is gone, or about to be.
     bool unlinked = false;
@@ -5751,6 +5810,24 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   uint64_t nextLiveliness = 0;
   uint64_t totalCachedMemory = 0;
   bool unlinked = false;
+
+  // Since when the process has been above its target, and what handing memory back has cost.
+  kj::Maybe<kj::TimePoint> processHighSince;
+  kj::Maybe<kj::TimePoint> nextProcessReport;
+  kj::Duration longestRelease = 0 * kj::SECONDS;
+
+  // A round of estimates over all copies, spread over as many checks as it takes.
+  struct NativeMemoryRound {
+    kj::Vector<uint64_t> workersLeft;
+    size_t workers = 0;
+    size_t nativeMemory = 0;
+    size_t teeBuffers = 0;
+  };
+  kj::Maybe<NativeMemoryRound> nativeMemoryRound;
+  kj::Maybe<kj::TimePoint> nextNativeMemoryRound;
+  kj::Maybe<kj::TimePoint> nextNativeMemorySummary;
+  // Since the last summary at WARNING, a garbage collection included.
+  kj::Duration longestNativeMemoryCheck = 0 * kj::SECONDS;
 
   void retainWhileStarting(kj::Rc<WorkerStubImpl>& stub);
 
@@ -5813,6 +5890,15 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     auto usage = service.getCurrentMemoryUsage();
     worker.memoryUsage =
         saturatingAdd(saturatingAdd(usage.heap, usage.external), worker.retainedSourceSize);
+    auto fullGcCount = worker.memoryLimit->getFullGcCount();
+    if (fullGcCount > 0) {
+      worker.externalAfterFullGc = fullGcCount == worker.measuredFullGcCount
+          ? kj::min(worker.externalAfterFullGc, usage.external)
+          : usage.external;
+      worker.measuredFullGcCount = fullGcCount;
+      worker.liveMemoryUsage =
+          liveMemory(worker, {.heap = usage.heap, .external = worker.externalAfterFullGc});
+    }
     KJ_IF_SOME(entry, findCached(worker)) {
       KJ_ASSERT(totalCachedMemory >= entry.memoryUsage);
       totalCachedMemory -= entry.memoryUsage;
@@ -5875,10 +5961,14 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
       TRACE_EVENT("workerd", "WorkerLoaderNamespace::evict", "namespace", namespaceName.cStr(),
           "deployment", name.cStr(), "memoryUsage", memoryUsage, "totalCachedMemory",
           totalCachedMemory, "maxCachedMemory", memoryLimits.maxCachedMemoryBytes);
+      kj::String live;
+      KJ_IF_SOME(bytes, worker->liveMemoryUsage) {
+        live = kj::str("; liveMemory = ", bytes);
+      }
       // WARNING so that it shows at the default log level: embedders size the budget from these.
       KJ_LOG(WARNING,
           kj::str("evicted dynamic Worker from loader cache; namespace = ", namespaceName,
-              "; name = ", name, "; memoryUsage = ", memoryUsage, "; totalCachedMemory = ",
+              "; name = ", name, "; memoryUsage = ", memoryUsage, live, "; totalCachedMemory = ",
               totalCachedMemory, "; maxCachedMemory = ", memoryLimits.maxCachedMemoryBytes,
               "; droppedWorkers = ", droppedWorkers, "; droppedMemory = ", droppedMemory));
     }
@@ -5919,6 +6009,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
   void startMonitoring() {
     if (monitorTask != kj::none || unlinked || memoryLimits == WorkerLoaderMemoryLimits{}) return;
+    nextMemoryReport = server.timer.now() + memoryLimits.workerMemoryReportSeconds * kj::SECONDS;
     monitorTask = monitorMemory().eagerlyEvaluate(
         [](kj::Exception&& exception) { KJ_LOG(ERROR, exception); });
   }
@@ -5932,13 +6023,244 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
           KJ_LOG(ERROR, "could not check the memory of a dynamic Worker", exception);
         }
       }
+      KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() { checkProcessMemory(); })) {
+        KJ_LOG(ERROR, "could not check the memory of the process", exception);
+      }
       stops.eraseAll([now = server.timer.now()](kj::String&, StopRecord& record) {
         return now - record.lastStop > REPEATED_STOP_WINDOW;
       });
       budgetDrops.eraseAll([now = server.timer.now()](kj::String&, DropRecord& record) {
         return now - record.lastSeen > DROP_RECORD_LIFETIME;
       });
+      KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() { reportLoadedWorkers(); })) {
+        KJ_LOG(ERROR, "could not report the memory of the loaded dynamic Workers", exception);
+      }
     }
+  }
+
+  // Splits the memory of the process up into the loaded copies. Only writes down what the last check
+  // of each copy found: this enters no isolate, collects no garbage and waits for nothing.
+  void reportLoadedWorkers() {
+    if (memoryLimits.workerMemoryReportSeconds == 0) return;
+    auto now = server.timer.now();
+    if (now < nextMemoryReport) return;
+    nextMemoryReport = now + memoryLimits.workerMemoryReportSeconds * kj::SECONDS;
+
+    size_t workers = 0;
+    size_t workerMemory = 0;
+    kj::Vector<LiveWorker*> reported;
+    for (auto& entry: liveWorkers) {
+      auto& worker = *entry.value;
+      if (worker.startupFailed) continue;
+      ++workers;
+      workerMemory = saturatingAdd(workerMemory, worker.memoryUsage);
+      if (worker.service == kj::none || worker.memoryUsage > REPORTED_SIZE) reported.add(&worker);
+    }
+    std::sort(reported.begin(), reported.end(),
+        [](LiveWorker* a, LiveWorker* b) { return a->memoryUsage > b->memoryUsage; });
+    if (reported.size() > MAX_REPORTED_WORKERS) reported.truncate(MAX_REPORTED_WORKERS);
+
+    size_t otherMemory = workerMemory;
+    auto entries = KJ_MAP(worker, reported) {
+      otherMemory -= kj::min(otherMemory, worker->memoryUsage);
+      kj::StringPtr name = "(unnamed)"_kj;
+      KJ_IF_SOME(n, worker->name) {
+        name = n;
+      }
+      auto size = worker->service == kj::none ? kj::str("loading") : megabytes(worker->memoryUsage);
+      kj::String live;
+      KJ_IF_SOME(bytes, worker->liveMemoryUsage) {
+        live = kj::str("; liveMegabytes = ", megabytes(bytes));
+      }
+      return kj::str("; name = ", name, "; megabytes = ", size, live, describeAge(*worker));
+    };
+    auto process = kj::str("unknown");
+    KJ_IF_SOME(bytes, getProcessMemory()) {
+      process = megabytes(bytes);
+    }
+    // WARNING so that it shows at the default log level: whoever sets this wants to see it.
+    KJ_LOG(WARNING,
+        kj::str("memory of each loaded dynamic Worker; namespace = ", namespaceName,
+            "; processMegabytes = ", process, "; workers = ", workers, "; workerMegabytes = ",
+            megabytes(workerMemory), "; otherWorkers = ", workers - reported.size(),
+            "; otherMegabytes = ", megabytes(otherMemory), kj::strArray(entries, "")));
+  }
+
+  static kj::String megabytes(size_t bytes) {
+    return kj::str((bytes + 500'000) / 1'000'000);
+  }
+
+  // Memory of the process that no Worker accounts for. Freed memory that the allocator keeps goes
+  // back to the system. The rest is only reported: nothing here says which Worker holds it.
+  void checkProcessMemory() {
+    uint64_t target = memoryLimits.processMemoryTargetBytes;
+    if (target == 0) return;
+    size_t before = KJ_UNWRAP_OR_RETURN(getProcessMemory());
+    if (before <= target) {
+      processHighSince = kj::none;
+      nativeMemoryRound = kj::none;
+      return;
+    }
+
+    size_t releasedBefore = getAllocatorMemory().released;
+    auto& clock = kj::systemPreciseMonotonicClock();
+    auto start = clock.now();
+    releaseFreeMemory(kj::min(before - target, RELEASE_PORTION));
+    auto duration = clock.now() - start;
+    longestRelease = kj::max(longestRelease, duration);
+    auto allocator = getAllocatorMemory();
+    if (allocator.released > releasedBefore) {
+      KJ_LOG(INFO,
+          kj::str("handed freed memory back to the system; namespace = ", namespaceName,
+              "; bytes = ", allocator.released - releasedBefore,
+              "; micros = ", duration / kj::MICROSECONDS));
+    }
+
+    auto now = server.timer.now();
+    if (now - processHighSince.orDefault(now) < PROCESS_REPORT_DELAY) {
+      if (processHighSince == kj::none) processHighSince = now;
+      return;
+    }
+    bool report = now >= nextProcessReport.orDefault(now);
+    if (!report && !memoryLimits.reportNativeMemory) return;
+
+    size_t process = getProcessMemory().orDefault(before);
+    size_t dynamicWorkers = 0;
+    for (auto& entry: liveWorkers) {
+      dynamicWorkers = saturatingAdd(dynamicWorkers, entry.value->memoryUsage);
+    }
+    size_t staticWorkers = 0;
+    for (auto& entry: server.services) {
+      KJ_IF_SOME(service, kj::tryDowncast<WorkerService>(*entry.value)) {
+        auto usage = service.getCurrentMemoryUsage();
+        staticWorkers = saturatingAdd(staticWorkers, saturatingAdd(usage.heap, usage.external));
+      }
+    }
+    auto accounted = saturatingAdd(saturatingAdd(dynamicWorkers, staticWorkers), allocator.free);
+    size_t unaccounted = process > accounted ? process - accounted : 0;
+    if (process <= target || unaccounted <= target / UNACCOUNTED_SHARE) {
+      nativeMemoryRound = kj::none;
+      return;
+    }
+    if (memoryLimits.reportNativeMemory) estimateNativeMemory(unaccounted);
+    if (!report) return;
+
+    nextProcessReport = now + WARNING_INTERVAL;
+    KJ_LOG(WARNING,
+        kj::str("process memory is high and not accounted for; namespace = ", namespaceName,
+            "; processMemory = ", process, "; processMemoryTarget = ", target,
+            "; unaccountedMemory = ", unaccounted, "; dynamicWorkerMemory = ", dynamicWorkers,
+            "; staticWorkerMemory = ", staticWorkers, "; freeMemory = ", allocator.free,
+            "; releasedMemory = ", allocator.released,
+            "; longestReleaseMicros = ", longestRelease / kj::MICROSECONDS));
+  }
+
+  // Looks for the Workers that hold what nobody accounts for, and only says so. `unaccounted` is
+  // how much that is.
+  void estimateNativeMemory(size_t unaccounted) {
+    auto now = server.timer.now();
+    if (nativeMemoryRound == kj::none) {
+      if (now < nextNativeMemoryRound.orDefault(now)) return;
+      nextNativeMemoryRound = now + NATIVE_MEMORY_INTERVAL;
+      auto& round = nativeMemoryRound.emplace();
+      for (auto& entry: liveWorkers) round.workersLeft.add(entry.key);
+    }
+    auto& round = KJ_ASSERT_NONNULL(nativeMemoryRound);
+
+    auto& clock = kj::systemPreciseMonotonicClock();
+    auto start = clock.now();
+    bool finished = continueRound(round, unaccounted, start + NATIVE_MEMORY_CHECK_TIME);
+    longestNativeMemoryCheck = kj::max(longestNativeMemoryCheck, clock.now() - start);
+    if (!finished) return;
+
+    auto message =
+        kj::str("estimated the native memory of dynamic Workers; namespace = ", namespaceName,
+            "; workers = ", round.workers, "; estimatedNativeMemory = ", round.nativeMemory,
+            "; teeBufferMemory = ", round.teeBuffers, "; unaccountedMemory = ", unaccounted,
+            "; longestCheckMicros = ", longestNativeMemoryCheck / kj::MICROSECONDS);
+    nativeMemoryRound = kj::none;
+    if (now >= nextNativeMemorySummary.orDefault(now)) {
+      nextNativeMemorySummary = now + WARNING_INTERVAL;
+      longestNativeMemoryCheck = 0 * kj::SECONDS;
+      KJ_LOG(WARNING, kj::str(message));
+    } else {
+      KJ_LOG(INFO, kj::str(message));
+    }
+  }
+
+  // Returns false if there is more to do in the next check.
+  bool continueRound(NativeMemoryRound& round, size_t unaccounted, kj::TimePoint deadline) {
+    auto& clock = kj::systemPreciseMonotonicClock();
+    while (!round.workersLeft.empty()) {
+      if (clock.now() >= deadline) return false;
+      auto next = [&]() { round.workersLeft.removeLast(); };
+      // One that cannot be estimated must not hold up the others.
+      KJ_ON_SCOPE_FAILURE(next());
+      KJ_IF_SOME(entry, liveWorkers.find(round.workersLeft.back())) {
+        auto worker = entry.addRef();
+        if (worker->memoryLimit->isExceeded()) {
+          next();
+          continue;
+        }
+        KJ_IF_SOME(service, worker->service) {
+          auto native = KJ_UNWRAP_OR_RETURN(
+              service->estimateNativeMemory(deadline, NATIVE_MEMORY_SAMPLE_SIZE), false);
+          auto teeBuffers = service->getTeeBufferSize();
+          // The estimate can be wrong, but no Worker holds more than there is.
+          auto total = kj::min(saturatingAdd(native, teeBuffers), unaccounted);
+          if (checkNativeMemory(*worker, *service, total, teeBuffers)) return false;
+          ++round.workers;
+          round.nativeMemory = saturatingAdd(round.nativeMemory, total);
+          round.teeBuffers = saturatingAdd(round.teeBuffers, teeBuffers);
+        }
+      }
+      next();
+    }
+
+    return true;
+  }
+
+  // Logs if the copy would be dropped if `native` counted towards its budget, by the same rules as
+  // in checkMemory() and overBudget(). Returns true if it has collected garbage instead, so that the
+  // estimate has to be made again. Unloads nothing.
+  bool checkNativeMemory(
+      LiveWorker& worker, WorkerService& service, size_t native, size_t teeBuffers) {
+    bool withoutGarbage = worker.collectedForEstimate;
+    worker.collectedForEstimate = false;
+    auto now = server.timer.now();
+    uint64_t budget = memoryLimits.workerMemoryBudgetBytes;
+    if (budget == 0 || !worker.cached || worker.keptOverBudget) return false;
+    if (now < worker.nextNativeMemoryWarning) return false;
+
+    auto usage = service.getCurrentMemoryUsage();
+    auto live = liveMemory(worker, usage);
+    if (live > budget || saturatingAdd(live, native) <= budget) return false;
+    if (now - worker.loadedAt <= REPEATED_DROP_WINDOW &&
+        budgetDrops.find(KJ_ASSERT_NONNULL(worker.name)) != kj::none) {
+      return false;
+    }
+    if (!withoutGarbage && usage.heap <= NATIVE_MEMORY_MAX_COLLECTED_HEAP) {
+      // The collection stops every Worker of the process, so at most one per copy and hour.
+      // It does not count as one of checkMemory()'s own, which must not have to wait for it.
+      if (now < worker.nextNativeMemoryGc) return false;
+      worker.nextNativeMemoryGc = now + WARNING_INTERVAL;
+      worker.collectedForEstimate = true;
+      auto& clock = kj::systemPreciseMonotonicClock();
+      auto start = clock.now();
+      service.collectGarbage();
+      KJ_LOG(WARNING,
+          kj::str("collected the garbage of a dynamic Worker for its estimate; ",
+              describe(worker, live), "; micros = ", (clock.now() - start) / kj::MICROSECONDS));
+      return true;
+    }
+
+    worker.nextNativeMemoryWarning = now + WARNING_INTERVAL;
+    KJ_LOG(WARNING,
+        kj::str("would drop dynamic Worker over its memory budget with its native memory; ",
+            describe(worker, live), "; estimatedNativeMemory = ", native,
+            "; teeBufferMemory = ", teeBuffers, "; memoryBudget = ", budget,
+            withoutGarbage ? ""_kj : "; garbage not collected"_kj));
+    return false;
   }
 
   void checkMemory(LiveWorker& worker) {
@@ -6039,13 +6361,17 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   }
 
   kj::String describe(LiveWorker& worker, size_t memoryUsage) {
+    return kj::str(
+        worker.memoryLimit->getLabel(), "; memoryUsage = ", memoryUsage, describeAge(worker));
+  }
+
+  kj::String describeAge(LiveWorker& worker) {
     auto now = server.timer.now();
     kj::String dropped;
     KJ_IF_SOME(droppedAt, worker.droppedAt) {
       dropped = kj::str("; droppedForSeconds = ", (now - droppedAt) / kj::SECONDS);
     }
-    return kj::str(worker.memoryLimit->getLabel(), "; memoryUsage = ", memoryUsage,
-        "; ageSeconds = ", (now - worker.loadedAt) / kj::SECONDS, dropped);
+    return kj::str("; ageSeconds = ", (now - worker.loadedAt) / kj::SECONDS, dropped);
   }
 
   void stoppedAtMemoryLimit(LiveWorker& worker) {
@@ -6088,6 +6414,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   kj::TaskSet retireTasks;
 
   kj::Maybe<kj::Promise<void>> monitorTask;
+  kj::TimePoint nextMemoryReport = kj::origin<kj::TimePoint>();
 
   void taskFailed(kj::Exception&& exception) override {
     // Startup failures are already handled by the WorkerStubImpl's startupTask (callers get the
@@ -6132,10 +6459,11 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         : owner(owner),
           worker(kj::mv(worker)),
           startupTask(start(server, kj::mv(isolateName), kj::mv(fetchSource))
-                          .catch_([memoryLimit = this->worker->memoryLimit.addRef()](
-                                      kj::Exception&& exception) -> kj::Promise<void> {
+                          .catch_([worker = this->worker.addRef()](
+                                      kj::Exception&& exception) mutable -> kj::Promise<void> {
+                            worker->startupFailed = true;
                             // However running out of memory made startup fail, that is the reason to report.
-                            if (memoryLimit->isExceeded()) return memoryLimitExceeded();
+                            if (worker->memoryLimit->isExceeded()) return memoryLimitExceeded();
                             return kj::mv(exception);
                           })
                           .fork()) {}
