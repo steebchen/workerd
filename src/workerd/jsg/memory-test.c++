@@ -59,7 +59,24 @@ struct Holder: public Object {
   }
 };
 
-JSG_DECLARE_ISOLATE_TYPE(MemoryTrackerIsolate, MemoryTrackerContext, Foo, Holder);
+// Holds as many strings as an app likes, as a Headers does.
+struct Strings: public Object {
+  kj::String value;
+  size_t count;
+  mutable size_t visited = 0;
+
+  Strings(size_t count, kj::String value): value(kj::mv(value)), count(count) {}
+
+  JSG_RESOURCE_TYPE(Strings) {}
+  void visitForMemoryInfo(MemoryTracker& tracker) const {
+    for (auto i KJ_UNUSED: kj::zeroTo(count)) {
+      ++visited;
+      tracker.trackField("value", value);
+    }
+  }
+};
+
+JSG_DECLARE_ISOLATE_TYPE(MemoryTrackerIsolate, MemoryTrackerContext, Foo, Holder, Strings);
 
 void runTest(auto callback) {
   MemoryTrackerIsolate isolate(v8System, kj::heap<jsg::IsolateObserver>());
@@ -189,6 +206,30 @@ KJ_TEST("native memory of many objects is estimated from a sample") {
     KJ_EXPECT(sample.sampled > 800 && sample.sampled < 1200, sample.sampled);
     KJ_EXPECT(sample.estimate() > PAIRS * 10'000 * 8 / 10, sample.estimate());
     KJ_EXPECT(sample.estimate() < PAIRS * 10'000 * 12 / 10, sample.estimate());
+  });
+}
+
+KJ_TEST("one object with very many strings is not visited to the end") {
+  MemoryTrackerIsolate isolate(v8System, kj::heap<jsg::IsolateObserver>());
+  isolate.runInLockScope([&](MemoryTrackerIsolate::Lock& lock) {
+    JSG_WITHIN_CONTEXT_SCOPE(
+        lock, lock.newContext<MemoryTrackerContext>().getHandle(lock), [&](jsg::Lock& js) {
+      for (auto value: {"value"_kj, ""_kj}) {
+        auto strings = js.alloc<Strings>(1'000'000, kj::str(value));
+        auto handle KJ_UNUSED = lock.getTypeHandler<Ref<Strings>>().wrap(js, strings.addRef());
+        auto sample = sampleAll(js, 1000);
+        KJ_EXPECT(strings->visited > 5'000 && strings->visited <= 10'001, strings->visited);
+        KJ_EXPECT(sample.sampled == sample.objects);
+        // What was visited counts.
+        KJ_EXPECT(sample.estimate() >= strings->visited * value.size() / 2, sample.estimate());
+      }
+
+      // The next object starts from the beginning.
+      auto few = js.alloc<Strings>(5'000, kj::str("value"));
+      auto handle KJ_UNUSED = lock.getTypeHandler<Ref<Strings>>().wrap(js, few.addRef());
+      sampleAll(js, 1000);
+      KJ_EXPECT(few->visited == 5'000, few->visited);
+    });
   });
 }
 

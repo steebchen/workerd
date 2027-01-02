@@ -5764,8 +5764,10 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     // that was first seen.
     kj::Maybe<uint> fullGcCountWhenHigh;
     kj::TimePoint nextForcedGc;
-    // When the estimate of native memory may collect this copy's garbage again.
+    // When the estimate of native memory may collect this copy's garbage again, and whether it has
+    // and still has to look what is left. A round can end before that.
     kj::TimePoint nextNativeMemoryGc;
+    bool collectedForEstimate = false;
     kj::TimePoint nextNativeMemoryWarning;
 
     // The namespace is gone, or about to be.
@@ -5813,9 +5815,6 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
   // A round of estimates over all copies, spread over as many checks as it takes.
   struct NativeMemoryRound {
     kj::Vector<uint64_t> workersLeft;
-    // The copy at the end of `workersLeft` is above its budget and is estimated a second time,
-    // without garbage.
-    bool collectedGarbage = false;
     size_t workers = 0;
     size_t nativeMemory = 0;
     size_t teeBuffers = 0;
@@ -6190,10 +6189,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
     auto& clock = kj::systemPreciseMonotonicClock();
     while (!round.workersLeft.empty()) {
       if (clock.now() >= deadline) return false;
-      auto next = [&]() {
-        round.collectedGarbage = false;
-        round.workersLeft.removeLast();
-      };
+      auto next = [&]() { round.workersLeft.removeLast(); };
       // One that cannot be estimated must not hold up the others.
       KJ_ON_SCOPE_FAILURE(next());
       KJ_IF_SOME(entry, liveWorkers.find(round.workersLeft.back())) {
@@ -6208,10 +6204,7 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
           auto teeBuffers = service->getTeeBufferSize();
           // The estimate can be wrong, but no Worker holds more than there is.
           auto total = kj::min(saturatingAdd(native, teeBuffers), unaccounted);
-          if (checkNativeMemory(*worker, *service, total, teeBuffers, round.collectedGarbage)) {
-            round.collectedGarbage = true;
-            return false;
-          }
+          if (checkNativeMemory(*worker, *service, total, teeBuffers)) return false;
           ++round.workers;
           round.nativeMemory = saturatingAdd(round.nativeMemory, total);
           round.teeBuffers = saturatingAdd(round.teeBuffers, teeBuffers);
@@ -6225,12 +6218,11 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
 
   // Logs if the copy would be dropped if `native` counted towards its budget, by the same rules as
   // in checkMemory() and overBudget(). Returns true if it has collected garbage instead, so that the
-  // estimate has to be made again.
-  bool checkNativeMemory(LiveWorker& worker,
-      WorkerService& service,
-      size_t native,
-      size_t teeBuffers,
-      bool collectedGarbage) {
+  // estimate has to be made again. Unloads nothing.
+  bool checkNativeMemory(
+      LiveWorker& worker, WorkerService& service, size_t native, size_t teeBuffers) {
+    bool withoutGarbage = worker.collectedForEstimate;
+    worker.collectedForEstimate = false;
     auto now = server.timer.now();
     uint64_t budget = memoryLimits.workerMemoryBudgetBytes;
     if (budget == 0 || !worker.cached || worker.keptOverBudget) return false;
@@ -6242,12 +6234,18 @@ class Server::WorkerLoaderNamespace: public kj::Refcounted, private kj::TaskSet:
         budgetDrops.find(KJ_ASSERT_NONNULL(worker.name)) != kj::none) {
       return false;
     }
-    if (!collectedGarbage) {
+    if (!withoutGarbage) {
       // The collection stops every Worker of the process, so at most one per copy and hour.
       // It does not count as one of checkMemory()'s own, which must not have to wait for it.
       if (now < worker.nextNativeMemoryGc) return false;
       worker.nextNativeMemoryGc = now + WARNING_INTERVAL;
+      worker.collectedForEstimate = true;
+      auto& clock = kj::systemPreciseMonotonicClock();
+      auto start = clock.now();
       service.collectGarbage();
+      KJ_LOG(WARNING,
+          kj::str("collected the garbage of a dynamic Worker for its estimate; ",
+              describe(worker, live), "; micros = ", (clock.now() - start) / kj::MICROSECONDS));
       return true;
     }
 

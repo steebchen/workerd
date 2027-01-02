@@ -10,6 +10,8 @@ on:
       - '.github/workflows/ploy-asan.yml'
       - 'src/workerd/api/streams/**'
       - 'src/workerd/jsg/**'
+      - 'src/workerd/server/**'
+      - 'src/workerd/util/stream-utils*'
       - 'patches/v8/**'
   workflow_dispatch:
 
@@ -54,6 +56,8 @@ jobs:
             //src/workerd/api:streams/queue-test@ \
             //src/workerd/api:streams/standard-test@ \
             //src/workerd/api/tests:streams-byob-close-reentry-test@ \
+            //src/workerd/api/tests:worker-loader-native-memory-test@ \
+            //src/workerd/util:stream-utils-test@ \
             //src/workerd/api/tests:streams-byte-cancel-uaf-test@ \
             //src/workerd/api/tests:streams-byte-handlePush-uaf-test@ \
             //src/workerd/api/tests:streams-consumer-reentry-gc-test@ \

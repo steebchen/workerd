@@ -336,19 +336,26 @@ class MemoryTracker final {
 
  private:
   class SizeGraph;
-  // Enough for any ordinary object, and few enough for a short visit of one that refers to a lot.
-  static constexpr size_t MAX_NODES_OF_SINGLE_OBJECT = 10'000;
+  // Enough for any ordinary object, and few enough for a short visit of one that holds a lot.
+  static constexpr size_t MAX_VISITS_OF_SINGLE_OBJECT = 10'000;
+  // Thrown to leave the loops of the visited object, however deep and wherever they are. Caught by
+  // runMeasurement().
+  struct TooManyVisits {};
 
   v8::Isolate* isolate_;
   v8::EmbedderGraph* graph_;
   std::stack<MemoryRetainerNode*> nodeStack_;
   kj::HashMap<const void*, MemoryRetainerNode*> seen_;
   // Set while a single object is visited.
-  kj::Maybe<size_t> remainingNodes_;
+  kj::Maybe<size_t> remainingVisits_;
   KJ_DISALLOW_AS_COROUTINE_PARAM;
 
   KJ_NOINLINE static size_t runMeasurement(
       v8::Isolate* isolate, kj::FunctionParam<void(MemoryTracker&)> visit);
+
+  // Counts whatever the visited object names, also what has no size or was seen already. An app
+  // decides how much that is.
+  inline void countVisit();
 
   // Whether to leave out an object that the visited one refers to.
   template <MemoryRetainer T>
@@ -384,13 +391,22 @@ class MemoryTracker final {
 
 // ======================================================================================
 
+void MemoryTracker::countVisit() {
+  KJ_IF_SOME(remaining, remainingVisits_) {
+    if (remaining == 0) throw TooManyVisits();
+    --remaining;
+  }
+}
+
 void MemoryTracker::trackFieldWithSize(
     kj::StringPtr edgeName, size_t size, kj::Maybe<kj::StringPtr> nodeName) {
+  countVisit();
   if (size > 0) addNode(nodeName.orDefault(edgeName), size, edgeName);
 }
 
 void MemoryTracker::trackInlineFieldWithSize(
     kj::StringPtr edgeName, size_t size, kj::Maybe<kj::StringPtr> nodeName) {
+  countVisit();
   if (size > 0) addNode(nodeName.orDefault(edgeName), size, edgeName);
 }
 
@@ -621,13 +637,10 @@ void MemoryTracker::track(const T* retainer, kj::Maybe<kj::StringPtr> edgeName) 
 
 template <MemoryRetainer T>
 bool MemoryTracker::isBeyondSingleObject(const T* retainer) {
-  KJ_IF_SOME(remaining, remainingNodes_) {
-    if (remaining == 0) return true;
-    --remaining;
-    if constexpr (MemoryRetainerObject<T>) {
-      if (!nodeStack_.empty()) {
-        return !const_cast<T*>(retainer)->jsgGetMemoryInfoWrapperObject(isolate_).IsEmpty();
-      }
+  countVisit();
+  if constexpr (MemoryRetainerObject<T>) {
+    if (remainingVisits_ != kj::none && !nodeStack_.empty()) {
+      return !const_cast<T*>(retainer)->jsgGetMemoryInfoWrapperObject(isolate_).IsEmpty();
     }
   }
   return false;

@@ -1,0 +1,23 @@
+using Workerd = import "/workerd/workerd.capnp";
+
+const unitTests :Workerd.Config = (
+  services = [
+    ( name = "worker-loader-native-memory-test",
+      worker = (
+        modules = [
+          (name = "worker", esModule = embed "worker-loader-native-memory-test.js")
+        ],
+        compatibilityFlags = ["nodejs_compat", "rpc", "experimental"],
+        bindings = [
+          # The process is always above this target.
+          (name = "loader", workerLoader = (
+            workerMemoryBudgetBytes = 67108864,
+            processMemoryTargetBytes = 1048576,
+            reportNativeMemory = true,
+            workerMemoryReportSeconds = 10,
+          )),
+        ],
+      )
+    ),
+  ],
+);

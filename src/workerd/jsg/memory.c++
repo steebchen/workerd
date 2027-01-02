@@ -101,7 +101,7 @@ class MemoryRetainerNode final: public v8::EmbedderGraph::Node {
 };
 
 namespace {
-kj::Maybe<MemoryRetainerNode&> getCurrentNode(const std::stack<MemoryRetainerNode*> stack) {
+kj::Maybe<MemoryRetainerNode&> getCurrentNode(const std::stack<MemoryRetainerNode*>& stack) {
   if (stack.empty()) return kj::none;
   return *stack.top();
 }
@@ -161,6 +161,7 @@ MemoryRetainerNode* MemoryTracker::addNode(
 
 MemoryRetainerNode* MemoryTracker::pushNode(
     kj::StringPtr nodeName, size_t size, kj::Maybe<kj::StringPtr> edgeName) {
+  countVisit();
   MemoryRetainerNode* n = addNode(nodeName, size, edgeName);
   nodeStack_.push(n);
   return n;
@@ -173,6 +174,7 @@ void MemoryTracker::decCurrentNodeSize(size_t size) {
 }
 
 void MemoryTracker::addEdge(v8::EmbedderGraph::Node* node, kj::StringPtr edgeName) {
+  countVisit();
   KJ_IF_SOME(currentNode, getCurrentNode(nodeStack_)) {
     graph_->AddEdge(&currentNode, node, edgeName.cStr());
   } else {
@@ -181,6 +183,7 @@ void MemoryTracker::addEdge(v8::EmbedderGraph::Node* node, kj::StringPtr edgeNam
 }
 
 void MemoryTracker::addEdge(MemoryRetainerNode* node, kj::StringPtr edgeName) {
+  countVisit();
   KJ_IF_SOME(currentNode, getCurrentNode(nodeStack_)) {
     graph_->AddEdge(&currentNode, node, edgeName.cStr());
   } else {
@@ -230,8 +233,12 @@ size_t MemoryTracker::runMeasurement(
   v8::HandleScope scope(isolate);
   SizeGraph graph;
   MemoryTracker tracker(isolate, &graph);
-  tracker.remainingNodes_ = MAX_NODES_OF_SINGLE_OBJECT;
-  visit(tracker);
+  tracker.remainingVisits_ = MAX_VISITS_OF_SINGLE_OBJECT;
+  try {
+    visit(tracker);
+  } catch (TooManyVisits&) {
+    // What was visited until then still counts.
+  }
   return graph.getSize();
 }
 
@@ -263,7 +270,7 @@ v8::OutputStream::WriteResult HeapSnapshotWriter::WriteAsciiChunk(char* data, in
 
 void MemoryTracker::trackField(
     kj::StringPtr edgeName, const v8::BackingStore* value, kj::Maybe<kj::StringPtr> nodeName) {
-  if (remainingNodes_ != kj::none) return;
+  if (remainingVisits_ != kj::none) return;
   trackFieldWithSize(edgeName, value->ByteLength(), "BackingStore"_kjc);
 }
 

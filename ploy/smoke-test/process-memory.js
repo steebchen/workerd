@@ -4,7 +4,28 @@ let requests = 0;
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (url.pathname === "/native") {
+    if (url.pathname === "/release") {
+      retained.length = 0;
+      for (let i = 0; i < 3; i++) {
+        gc();
+        await scheduler.wait(10);
+      }
+    }
+    if (url.pathname === "/many") {
+      const headers = new Headers();
+      for (let i = 0; i < 1000000; i++) headers.append("x-many", "v");
+      retained.push(headers);
+    }
+    if (url.pathname.startsWith("/objects/")) {
+      // Small objects that refer to each other all over the heap, about 90 bytes each.
+      const all = [];
+      const count = Number(url.pathname.slice(9));
+      for (let i = 0; i < count; i++) {
+        all.push({ last: all[i - 1], any: all[(Math.random() * i) | 0], text: "k" + i, i });
+      }
+      retained.push(all);
+    }
+    if (["/native", "/many"].includes(url.pathname) || url.pathname.startsWith("/objects/")) {
       // About 200 MiB of native memory that V8 is not told about, and 40 MiB on the heap.
       for (let i = 0; i < 40; i++) retained.push(new Array(131072).fill(1.5));
       for (let i = 0; i < 5000; i++) {
